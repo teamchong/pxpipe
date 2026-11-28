@@ -815,6 +815,8 @@ export interface TransformInfo {
    *  only the delta (exclude from rollup either way). 'failed': no baseline.
    *  undefined: no probe attempted. */
   baselineProbeStatus?: 'ok' | 'partial' | 'failed';
+  /** When baselineProbeStatus is 'failed': why (e.g. `http_401:authentication_error`, `fetch_error:TimeoutError`). */
+  baselineProbeError?: string;
   /** Request was a server-side thread continuation (`thread.type === "continue"`). */
   threadContinue?: boolean;
 }

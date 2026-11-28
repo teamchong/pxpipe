@@ -1,6 +1,6 @@
 import { createCanvas, loadImage } from '@napi-rs/canvas';
 import { describe, expect, it } from 'vitest';
-import { encodeGrayPng, encodeRgbPng } from '../src/core/png.js';
+import { bytesToBase64, encodeGrayPng, encodeRgbPng } from '../src/core/png.js';
 
 /**
  * The encoder applies PNG's Average scanline filter, which must be bit-exact
@@ -119,5 +119,20 @@ describe('PNG encoder is lossless', () => {
         pixels[i * 3], pixels[i * 3 + 1], pixels[i * 3 + 2],
       ]);
     }
+  });
+
+  it('memoizes bytesToBase64 on immutable PNG buffers without caching mutable scratch arrays', async () => {
+    const png = await encodeGrayPng(new Uint8Array([0, 255, 255, 0]), 2, 2);
+    const first = bytesToBase64(png);
+    const second = bytesToBase64(png);
+    expect(first).toBe(Buffer.from(png).toString('base64'));
+    expect(second).toBe(first);
+
+    const scratch = new Uint8Array([1, 2, 3, 4]);
+    const before = bytesToBase64(scratch);
+    scratch[0] = 99;
+    const after = bytesToBase64(scratch);
+    expect(after).not.toBe(before);
+    expect(after).toBe(Buffer.from(scratch).toString('base64'));
   });
 });

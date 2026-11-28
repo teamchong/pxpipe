@@ -1393,16 +1393,26 @@ async function renderTextToPngsUncached(
   // Dense pages (DENSE_CONTENT_CHARS_PER_IMAGE) fill the full 1932 px height;
   // the slab budget (READABLE_CHARS_PER_IMAGE) keeps its shorter row cap.
   const linesPerImg = Math.min(hardLinesPerImg, Math.max(1, Math.floor(maxCharsPerImage / cols)));
-
-  const images: RenderedImage[] = [];
+  const rawPages = splitWrappedLinesIntoReadablePages(lines, linesPerImg, maxCharsPerImage);
   let slotCursor = 0;
-  for (const page of splitWrappedLinesIntoReadablePages(lines, linesPerImg, maxCharsPerImage)) {
+  const slices = rawPages.map((page) => {
     const chunk = page.join('\n');
     const slotChunk = slotLines
       ? slotLines.slice(slotCursor, slotCursor + page.length).join('\n')
       : undefined;
     slotCursor += page.length;
-    images.push(await renderChunkToPng(chunk, cols, style, maxHeightPx, slotChunk, true));
+    return { chunk, slotChunk };
+  });
+  // Cap concurrent framebuffers so Workers stay well inside its 128 MiB isolate
+  // ceiling while overlapping native CompressionStream('deflate') threads on bursts.
+  const RENDER_CONCURRENCY = 4;
+  const images = new Array<RenderedImage>(slices.length);
+  for (let i = 0; i < slices.length; i += RENDER_CONCURRENCY) {
+    const batch = slices.slice(i, i + RENDER_CONCURRENCY);
+    const rendered = await Promise.all(
+      batch.map((s) => renderChunkToPng(s.chunk, cols, style, maxHeightPx, s.slotChunk, true)),
+    );
+    for (let j = 0; j < rendered.length; j++) images[i + j] = rendered[j]!;
   }
   return images;
 }

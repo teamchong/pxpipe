@@ -200,6 +200,10 @@ function packIndexedRgb(pixels: Uint8Array, width: number, height: number): Inde
   return { bitDepth, plte, packed };
 }
 
+const immutablePngs = new WeakSet<Uint8Array>();
+const pngBase64Cache = new WeakMap<Uint8Array, string>();
+const nativeToBase64 = (Uint8Array.prototype as Uint8Array & { toBase64?: () => string }).toBase64;
+
 async function encodeIndexedPng(width: number, height: number, pack: IndexedPack): Promise<Uint8Array> {
   const ihdr = new Uint8Array(13);
   ihdr.set(u32be(width), 0);
@@ -209,13 +213,15 @@ async function encodeIndexedPng(width: number, height: number, pack: IndexedPack
 
   const compressed = await deflateZlib(pack.packed);
 
-  return concat([
+  const png = concat([
     PNG_SIGNATURE,
     chunk('IHDR', ihdr),
     chunk('PLTE', pack.plte),
     chunk('IDAT', compressed),
     chunk('IEND', new Uint8Array(0)),
   ]);
+  immutablePngs.add(png);
+  return png;
 }
 
 /** Encode a single-channel (grayscale) buffer as PNG bytes. pixels is row-major, length = width × height. */
@@ -235,12 +241,14 @@ export async function encodeGrayPng(pixels: Uint8Array, width: number, height: n
 
   const compressed = await deflateZlib(filterNone(pixels, width, height, 1));
 
-  return concat([
+  const png = concat([
     PNG_SIGNATURE,
     chunk('IHDR', ihdr),
     chunk('IDAT', compressed),
     chunk('IEND', new Uint8Array(0)),
   ]);
+  immutablePngs.add(png);
+  return png;
 }
 
 /** Encode an RGB (3 bytes/pixel, R,G,B) buffer as PNG bytes. length = width × height × 3. */
@@ -259,20 +267,35 @@ export async function encodeRgbPng(pixels: Uint8Array, width: number, height: nu
 
   const compressed = await deflateZlib(filterNone(pixels, width, height, 3));
 
-  return concat([
+  const png = concat([
     PNG_SIGNATURE,
     chunk('IHDR', ihdr),
     chunk('IDAT', compressed),
     chunk('IEND', new Uint8Array(0)),
   ]);
+  immutablePngs.add(png);
+  return png;
 }
 
-/** Base64-encode bytes. Chunks to avoid call-stack blow-up from String.fromCharCode(...bigArray). */
+/**
+ * Base64-encode bytes. Uses TC39 Uint8Array.prototype.toBase64 when available
+ * (Node 24+, Workers, modern browsers) with chunked btoa fallback, and memoizes
+ * immutable PNG buffers so shared render_cache hits skip re-encoding on warm turns.
+ */
 export function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const CHUNK = 0x8000;
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  const cached = pngBase64Cache.get(bytes);
+  if (cached !== undefined) return cached;
+  let encoded: string;
+  if (typeof nativeToBase64 === 'function') {
+    encoded = nativeToBase64.call(bytes);
+  } else {
+    let binary = '';
+    const CHUNK = 0x8000;
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+    }
+    encoded = btoa(binary);
   }
-  return btoa(binary);
+  if (immutablePngs.has(bytes)) pngBase64Cache.set(bytes, encoded);
+  return encoded;
 }

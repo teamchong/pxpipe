@@ -136,47 +136,61 @@ describe('proxy usage extraction', () => {
     expect(captured?.stopReason).toBe('STOP');
   });
 
-  it('uses Gemini countTokens for the gate and measured text baseline', async () => {
+  it('defers Gemini baseline countTokens until after upstream response headers without blocking TTFT', async () => {
+    const callOrder: string[] = [];
     const upstreamRequests: Request[] = [];
+    let resolveCountTokensGate!: () => void;
+    const countTokensGate = new Promise<void>((resolve) => { resolveCountTokensGate = resolve; });
     const restore = mockUpstream(async (req) => {
       upstreamRequests.push(req.clone());
       if (req.url.includes(':countTokens')) {
+        callOrder.push('countTokens');
+        await countTokensGate;
         const body = await req.clone().json() as {
           generateContentRequest?: { model?: string; contents?: unknown; systemInstruction?: unknown };
           contents?: unknown;
         };
         expect(body.generateContentRequest?.contents ?? body.contents).toBeDefined();
-        return new Response(JSON.stringify({
-          totalTokens: JSON.stringify(body).includes('inlineData') ? 120 : 400,
-        }), { headers: { 'content-type': 'application/json' } });
+        expect(JSON.stringify(body)).not.toContain('inlineData');
+        return new Response(JSON.stringify({ totalTokens: 400 }), {
+          headers: { 'content-type': 'application/json' },
+        });
       }
+      callOrder.push('streamGenerateContent');
       return new Response(JSON.stringify({
         candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
         usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 1 },
       }), { headers: { 'content-type': 'application/json' } });
     });
     let captured: ProxyEvent | undefined;
+    let resolveEvent!: () => void;
+    const eventDone = new Promise<void>((resolve) => { resolveEvent = resolve; });
     const proxy = createProxy({
       upstream: 'http://gateway.test',
       transform: { compress: true },
-      onRequest: (event) => { captured = event; },
+      onRequest: (event) => { captured = event; resolveEvent(); },
     });
     const body = JSON.stringify({
       model: 'gemini-body-must-not-win',
       systemInstruction: { parts: [{ text: 'System instruction. '.repeat(300) }] },
       contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
     });
+    // Response headers return before countTokens resolves (zero TTFT blocking).
     const res = await proxy(new Request(
       'http://localhost/google-ai-studio/v1beta/models/gemini-3.6-flash:streamGenerateContent?alt=sse&key=test',
       { method: 'POST', headers: { 'content-type': 'application/json' }, body },
     ));
+    expect(res.status).toBe(200);
     await res.text();
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    resolveCountTokensGate();
+    await eventDone;
     restore();
 
-    expect(upstreamRequests.filter((req) => req.url.includes(':countTokens'))).toHaveLength(2);
-    expect(upstreamRequests[0]!.url).toContain(':countTokens?key=test');
-    expect(upstreamRequests[0]!.url).not.toContain('alt=sse');
+    expect(callOrder).toEqual(['streamGenerateContent', 'countTokens']);
+    const countReqs = upstreamRequests.filter((req) => req.url.includes(':countTokens'));
+    expect(countReqs).toHaveLength(1);
+    expect(countReqs[0]!.url).toContain(':countTokens?key=test');
+    expect(countReqs[0]!.url).not.toContain('alt=sse');
     expect(captured?.accountingProvider).toBe('google');
     expect(captured?.info?.compressed).toBe(true);
     expect(captured?.info?.baselineTokens).toBe(400);
@@ -186,44 +200,93 @@ describe('proxy usage extraction', () => {
     expect(captured?.info?.baselineProbeStatus).toBe('ok');
   });
 
-  it('reverts Gemini compression when countTokens proves negative savings', async () => {
+  it('skips countTokens entirely on unprofitable, /v1internal, cloudflare-ai-gateway, and upstream-500 Google requests', async () => {
+    const upstreamRequests: Request[] = [];
     const forwardedBodies: string[] = [];
     const restore = mockUpstream(async (req) => {
-      if (req.url.includes(':countTokens')) {
-        const body = await req.clone().json() as { contents?: unknown };
-        return new Response(JSON.stringify({
-          // transformed (image) is 500, baseline (text) is 400 -> negative savings
-          totalTokens: JSON.stringify(body).includes('inlineData') ? 500 : 400,
-        }), { headers: { 'content-type': 'application/json' } });
-      }
+      upstreamRequests.push(req.clone());
       forwardedBodies.push(await req.clone().text());
+      if (req.url.includes('status=500')) {
+        return new Response(JSON.stringify({ error: { message: 'boom' } }), {
+          status: 500,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
       return new Response(JSON.stringify({
         candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
         usageMetadata: { promptTokenCount: 400, candidatesTokenCount: 1 },
       }), { headers: { 'content-type': 'application/json' } });
     });
-    let captured: ProxyEvent | undefined;
+    const events: ProxyEvent[] = [];
+    let resolveAll!: () => void;
+    const allEventsDone = new Promise<void>((resolve) => { resolveAll = resolve; });
+    const onRequest = (event: ProxyEvent) => {
+      events.push(event);
+      if (events.length === 4) resolveAll();
+    };
     const proxy = createProxy({
       upstream: 'http://gateway.test',
       transform: { compress: true },
-      onRequest: (event) => { captured = event; },
+      onRequest,
     });
-    const body = JSON.stringify({
+    const gatewayProxy = createProxy({
+      provider: 'cloudflare-ai-gateway',
+      gatewayBaseUrl: 'http://gateway.test',
+      transform: { compress: true },
+      onRequest,
+    });
+
+    // 1. Short unprofitable system instruction -> local gate skips compression and fires 0 probes
+    const tinyBody = JSON.stringify({
+      systemInstruction: { parts: [{ text: 'Short prompt.' }] },
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    });
+    const res1 = await proxy(new Request(
+      'http://localhost/google-ai-studio/v1beta/models/gemini-3.6-flash:generateContent',
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: tinyBody },
+    ));
+    await res1.text();
+
+    // 2. Cloud Code PA (/v1internal) -> compresses locally and skips unrouted :countTokens
+    const bigBody = JSON.stringify({
       systemInstruction: { parts: [{ text: 'System instruction. '.repeat(300) }] },
       contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
     });
-    const res = await proxy(new Request(
-      'http://localhost/google-ai-studio/v1beta/models/gemini-3.6-flash:generateContent',
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body },
+    const res2 = await proxy(new Request(
+      'http://localhost/v1internal:streamGenerateContent?alt=sse',
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'gemini-3.6-flash', request: JSON.parse(bigBody) }) },
     ));
-    await res.text();
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await res2.text();
+
+    // 3. Cloudflare AI Gateway -> compresses locally and skips unrouted :countTokens
+    const res3 = await gatewayProxy(new Request(
+      'http://localhost/google-ai-studio/v1beta/models/gemini-3.6-flash:generateContent',
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: bigBody },
+    ));
+    await res3.text();
+
+    // 4. Upstream 500 on Google AI Studio -> does not waste a post-response :countTokens probe
+    const res4 = await proxy(new Request(
+      'http://localhost/google-ai-studio/v1beta/models/gemini-3.6-flash:generateContent?status=500',
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: bigBody },
+    ));
+    await res4.text();
+
+    await allEventsDone;
     restore();
 
-    expect(forwardedBodies).toHaveLength(1);
+    expect(upstreamRequests.filter((req) => req.url.includes(':countTokens'))).toHaveLength(0);
     expect(forwardedBodies[0]).not.toContain('inlineData');
-    expect(captured?.info?.compressed).toBe(false);
-    expect(captured?.info?.reason).toContain('not_profitable');
+    expect(events[0]!.info?.compressed).toBe(false);
+    expect(events[0]!.info?.reason).toContain('not_profitable');
+    expect(events[0]!.info?.baselineProbeStatus).toBeUndefined();
+    expect(events[1]!.info?.compressed).toBe(true);
+    expect(events[1]!.info?.baselineProbeStatus).toBeUndefined();
+    expect(events[2]!.info?.compressed).toBe(true);
+    expect(events[2]!.info?.baselineProbeStatus).toBeUndefined();
+    expect(events[3]!.info?.compressed).toBe(true);
+    expect(events[3]!.info?.baselineProbeStatus).toBeUndefined();
+    expect(events[3]!.status).toBe(500);
   });
 
   it('retains local Gemini compression when optional countTokens probe fails', async () => {

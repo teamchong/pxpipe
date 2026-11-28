@@ -43,7 +43,7 @@ import {
   appendPinBlock, canAppendPinBlock, foldPins, stripPinCommands,
   stripPinCommandsFromSystem, type Pin,
 } from './pin.js';
-import { factSheetText } from './factsheet.js';
+import { factSheetTextCached } from './factsheet.js';
 import { stripSchemaDescriptions, schemaHasStructure } from './schema-strip.js';
 import { bytesToBase64 } from './png.js';
 import {
@@ -2078,7 +2078,7 @@ async function compressToolResultsInPlace(
               for (const [cp, n] of dcp) {
                 droppedCodepoints.set(cp, (droppedCodepoints.get(cp) ?? 0) + n);
               }
-              const trFactSheet = factSheetText(innerRaw);
+              const trFactSheet = await factSheetTextCached(innerRaw);
               rewritten.push({
                 ...tr,
                 content: trFactSheet ? [...imgs, { type: 'text' as const, text: trFactSheet }] : imgs,
@@ -2180,7 +2180,7 @@ async function compressToolResultsInPlace(
                 newInner.push(out as ImageBlock);
                 info.imageBytes += approxBlockBytes(img);
               }
-              const partFactSheet = factSheetText(innerTextRaw);
+              const partFactSheet = await factSheetTextCached(innerTextRaw);
               if (partFactSheet) newInner.push({ type: 'text', text: partFactSheet });
               info.imagePixels = (info.imagePixels ?? 0) + pixels;
               info.toolResultImgs = (info.toolResultImgs ?? 0) + imgs.length;
@@ -2835,7 +2835,7 @@ export async function transformRequest(
       // byte-identically next turn. Rendering them lost more to cache misses
       // than it saved in tokens, so the path is gone rather than flag-gated.
 
-      const slabFactSheet = factSheetText(combinedRaw);
+      const slabFactSheet = await factSheetTextCached(combinedRaw);
       m.content = [
         ...imageBlocks,
         ...(slabFactSheet ? [{ type: 'text' as const, text: slabFactSheet }] : []),

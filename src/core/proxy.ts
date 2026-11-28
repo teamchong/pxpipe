@@ -802,41 +802,6 @@ function normalizeUsage(raw: unknown): Usage | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function revertedGoogleInfo(
-  info: TransformInfo,
-  reason: string,
-  baselineProbeStatus: 'ok' | 'failed',
-): TransformInfo {
-  return {
-    ...info,
-    compressed: false,
-    reason,
-    compressedChars: 0,
-    imageCount: 0,
-    imageBytes: 0,
-    imagePixels: undefined,
-    imageTokens: undefined,
-    baselineImagedTokens: undefined,
-    nativeInjectedTokens: undefined,
-    firstImagePng: undefined,
-    firstImageWidth: undefined,
-    firstImageHeight: undefined,
-    imagePngs: undefined,
-    imageDims: undefined,
-    imageSourceText: undefined,
-    imageSourceTexts: undefined,
-    toolResultImgs: undefined,
-    collapsedTurns: undefined,
-    collapsedChars: undefined,
-    collapsedImages: undefined,
-    historyTextChars: undefined,
-    historyReason: undefined,
-    bucketChars: undefined,
-    gateEval: undefined,
-    baselineProbeStatus,
-  };
-}
-
 function measureOpenAIChoices(obj: Record<string, unknown>, m: OutputMeasurement): void {
   const choices = obj.choices;
   if (!Array.isArray(choices)) return;
@@ -1829,7 +1794,7 @@ let responseContentType: string | undefined;
     let baselinePromise: Promise<number | null> | undefined;
     let baselineCacheablePromise: Promise<number | null> | undefined;
     let baselineStatusApplies = false;
-    // Server-side thread continuation: the probe sees only the delta, while usage
+    let deferredGoogleBaseline: { url: string; body: Uint8Array; headers: Headers; model: string } | undefined;
     // bills the server-held thread too, so the pair is not a counterfactual.
     let threadContinue = false;
     let responsesStreaming = false;
@@ -1976,12 +1941,19 @@ let responseContentType: string | undefined;
               ? await transformOpenAIChatCompletions(bodyIn, effectiveOpts)
               : await transformOpenAIResponses(bodyIn, effectiveOpts);
         transformMs = Date.now() - tTransform;
-        // Cloud Code PA (/v1internal:*) does not accept the Gemini Developer API :countTokens
-        // payload shapes; probing it blocks every compressed turn for up to COUNT_TOKENS_TIMEOUT_MS
-        // (30s) while uploading both the raw and imaged bodies twice before always failing.
-        // Local profitability from transformGoogleGenerateContent still gates compression.
+        // Defer Gemini :countTokens until after upstream response headers arrive (zero TTFT
+        // overhead) and skip it altogether on Cloud Code PA (/v1internal:*) and Cloudflare AI
+        // Gateway, neither of which routes Developer API :countTokens. Local profitability from
+        // transformGoogleGenerateContent already gates compression, and actual post-compression
+        // prompt tokens come back in usageMetadata.promptTokenCount so we only need one
+        // uncompressed baseline probe.
         const isCloudCodePa = url.pathname.startsWith('/v1internal:');
-        if (isGoogle && r.info.compressed && !isCloudCodePa) {
+        if (
+          isGoogle
+          && r.info.compressed
+          && !isCloudCodePa
+          && config.provider !== 'cloudflare-ai-gateway'
+        ) {
           const countHeaders = applyGatewayHeaders(filterHeaders(req.headers, STRIP_REQ_HEADERS));
           countHeaders.set('content-type', 'application/json');
           const countUrl = new URL(
@@ -1992,29 +1964,12 @@ let responseContentType: string | undefined;
           );
           for (const [key, value] of url.searchParams) countUrl.searchParams.append(key, value);
           countUrl.searchParams.delete('alt');
-          const [baseline, transformed] = await Promise.all([
-            countGoogleTokensUpstream(countUrl.toString(), bodyIn, countHeaders, model!),
-            countGoogleTokensUpstream(countUrl.toString(), r.body, countHeaders, model!),
-          ]);
-          if (baseline !== null && transformed !== null) {
-            if (transformed >= baseline) {
-              r = {
-                body: bodyIn,
-                info: revertedGoogleInfo(
-                  r.info,
-                  `not_profitable (${transformed} >= ${baseline} tokens)`,
-                  'ok',
-                ),
-              };
-            } else {
-              r.info.baselineTokens = baseline;
-              r.info.baselineProbeStatus = 'ok';
-            }
-          } else {
-            // Upstream gateway does not route :countTokens (e.g. Cloudflare AI Gateway).
-            // Retain local profitability decision computed by transformGoogleGenerateContent.
-            r.info.baselineProbeStatus = 'failed';
-          }
+          deferredGoogleBaseline = {
+            url: countUrl.toString(),
+            body: bodyIn,
+            headers: countHeaders,
+            model: model!,
+          };
         }
         if (!modelOk) r.info.reason = 'unsupported_model';
         bodyOut = r.body as unknown as BodyInit; // TS narrows Uint8Array away from BodyInit
@@ -2324,7 +2279,15 @@ let responseContentType: string | undefined;
     const firstByteMs = Date.now() - t0;
     responseContentType = upstreamRes.headers.get('content-type') ?? undefined;
     responseContentEncoding = upstreamRes.headers.get('content-encoding') ?? undefined;
-
+    if (deferredGoogleBaseline && upstreamRes.ok) {
+      baselineStatusApplies = true;
+      baselinePromise = countGoogleTokensUpstream(
+        deferredGoogleBaseline.url,
+        deferredGoogleBaseline.body,
+        deferredGoogleBaseline.headers,
+        deferredGoogleBaseline.model,
+      );
+    }
     // Tee: client gets one side; scanner reads the other for usage/measurement/error body.
 let teed: Response;
     let usagePromise: Promise<Usage | undefined>;

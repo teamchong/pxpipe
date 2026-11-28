@@ -206,26 +206,10 @@ export function extractFactSheetTokensAllPages(
   return { kept: kept.map((e) => e.token), dropped };
 }
 
-/** Entry-carrying variant of `extractFactSheetTokensAllPages`: same kept set and
- *  order, with per-token occurrence counts summed across all pages. */
-export function extractFactSheetEntriesAllPages(
-  text: string,
-  charsPerPage: number,
+function rankMergedFactSheetEntries(
+  counts: ReadonlyMap<string, number>,
+  all: readonly string[],
 ): { kept: FactSheetEntry[]; dropped: number } {
-  const counts = new Map<string, number>();
-  const all: string[] = [];
-
-  // Walk the text in page-sized chunks. Each chunk is ≤ charsPerPage < MAX_SCAN,
-  // so extractFactSheetEntries will not truncate within a chunk.
-  const pageCount = Math.max(1, Math.ceil(text.length / charsPerPage));
-  for (let i = 0; i < pageCount; i++) {
-    const chunk = text.slice(i * charsPerPage, (i + 1) * charsPerPage);
-    for (const { token, count } of extractFactSheetEntries(chunk)) {
-      if (!counts.has(token)) all.push(token);
-      counts.set(token, (counts.get(token) ?? 0) + count);
-    }
-  }
-
   // Re-apply the global priority budget so a tier-0 identifier on page 5
   // is never evicted by many tier-1 tokens from page 1.
   const ranked = all
@@ -238,16 +222,133 @@ export function extractFactSheetEntriesAllPages(
     if (tier === 2 && urls++ >= MAX_URLS) continue;
     kept.push({ token: t, count: counts.get(t) ?? 1 });
   }
-
   return { kept, dropped: all.length - kept.length };
 }
 
-const OPEN =
-  '[Exact identifiers from the rendered context above (paths, ids, versions, numbers) — quote these verbatim instead of transcribing them from the image: ';
-/** Variant used when at least one token repeats — explains the ×N annotation so the
- *  model can answer tally questions from the sheet instead of counting glyph rows. */
-const OPEN_COUNTS =
-  '[Exact identifiers from the rendered context above (paths, ids, versions, numbers) — quote these verbatim instead of transcribing them from the image; ×N marks a token that occurs N times within the imaged content: ';
+/**
+ * Entry-carrying variant of `extractFactSheetTokensAllPages`: same kept set and
+ * order, with per-token occurrence counts summed across all pages.
+ */
+export function extractFactSheetEntriesAllPages(
+  text: string,
+  charsPerPage: number,
+): { kept: FactSheetEntry[]; dropped: number } {
+  const counts = new Map<string, number>();
+  const all: string[] = [];
+  // Walk the text in page-sized chunks. Each chunk is <= charsPerPage < MAX_SCAN,
+  // so extractFactSheetEntries will not truncate within a chunk.
+  const pageCount = Math.max(1, Math.ceil(text.length / charsPerPage));
+  for (let i = 0; i < pageCount; i++) {
+    const chunk = text.slice(i * charsPerPage, (i + 1) * charsPerPage);
+    for (const { token, count } of extractFactSheetEntries(chunk)) {
+      if (!counts.has(token)) all.push(token);
+      counts.set(token, (counts.get(token) ?? 0) + count);
+    }
+  }
+  return rankMergedFactSheetEntries(counts, all);
+}
+
+const FACTSHEET_CACHE_DOMAIN = 'pxpipe/factsheet-entries/v1\n';
+const MAX_FACTSHEET_CACHE_ENTRIES = 512;
+const factSheetCacheEncoder = new TextEncoder();
+const factSheetEntryCache = new Map<string, readonly FactSheetEntry[]>();
+let factSheetCacheHits = 0;
+let factSheetCacheMisses = 0;
+
+async function factSheetCacheKey(kind: string, charsPerPage: number, text: string): Promise<string> {
+  const header = `${FACTSHEET_CACHE_DOMAIN}${kind}:${charsPerPage}:${text.length}\n`;
+  const payload = factSheetCacheEncoder.encode(header + text);
+  const digest = await crypto.subtle.digest('SHA-256', payload);
+  const bytes = new Uint8Array(digest);
+  let hex = '';
+  for (const b of bytes) hex += b.toString(16).padStart(2, '0');
+  return hex;
+}
+
+function getFactSheetEntryCache(key: string): readonly FactSheetEntry[] | undefined {
+  const hit = factSheetEntryCache.get(key);
+  if (hit === undefined) return undefined;
+  factSheetEntryCache.delete(key);
+  factSheetEntryCache.set(key, hit);
+  return hit;
+}
+
+function setFactSheetEntryCache(key: string, entries: readonly FactSheetEntry[]): void {
+  if (factSheetEntryCache.has(key)) factSheetEntryCache.delete(key);
+  factSheetEntryCache.set(key, entries);
+  while (factSheetEntryCache.size > MAX_FACTSHEET_CACHE_ENTRIES) {
+    const oldest = factSheetEntryCache.keys().next().value;
+    if (oldest === undefined) break;
+    factSheetEntryCache.delete(oldest);
+  }
+}
+
+export function clearFactSheetCache(): void {
+  factSheetEntryCache.clear();
+  factSheetCacheHits = 0;
+  factSheetCacheMisses = 0;
+}
+
+export function factSheetCacheStats(): { entries: number; hits: number; misses: number } {
+  return {
+    entries: factSheetEntryCache.size,
+    hits: factSheetCacheHits,
+    misses: factSheetCacheMisses,
+  };
+}
+
+async function extractFactSheetEntriesCached(text: string): Promise<readonly FactSheetEntry[]> {
+  if (text.length <= MAX_SCAN) {
+    const key = await factSheetCacheKey('single', MAX_SCAN, text);
+    const hit = getFactSheetEntryCache(key);
+    if (hit !== undefined) {
+      factSheetCacheHits++;
+      return hit;
+    }
+    factSheetCacheMisses++;
+    const entries = extractFactSheetEntries(text);
+    setFactSheetEntryCache(key, entries);
+    return entries;
+  }
+
+  const wholeKey = await factSheetCacheKey('multi', FACTSHEET_PAGE_CHARS, text);
+  const wholeHit = getFactSheetEntryCache(wholeKey);
+  if (wholeHit !== undefined) {
+    factSheetCacheHits++;
+    return wholeHit;
+  }
+  factSheetCacheMisses++;
+
+  const counts = new Map<string, number>();
+  const all: string[] = [];
+  const pageCount = Math.max(1, Math.ceil(text.length / FACTSHEET_PAGE_CHARS));
+  for (let i = 0; i < pageCount; i++) {
+    const chunk = text.slice(i * FACTSHEET_PAGE_CHARS, (i + 1) * FACTSHEET_PAGE_CHARS);
+    const chunkKey = await factSheetCacheKey('single', MAX_SCAN, chunk);
+    let chunkEntries = getFactSheetEntryCache(chunkKey);
+    if (chunkEntries !== undefined) {
+      factSheetCacheHits++;
+    } else {
+      factSheetCacheMisses++;
+      chunkEntries = extractFactSheetEntries(chunk);
+      setFactSheetEntryCache(chunkKey, chunkEntries);
+    }
+    for (const { token, count } of chunkEntries) {
+      if (!counts.has(token)) all.push(token);
+      counts.set(token, (counts.get(token) ?? 0) + count);
+    }
+  }
+  const { kept } = rankMergedFactSheetEntries(counts, all);
+  setFactSheetEntryCache(wholeKey, kept);
+  return kept;
+}
+
+const OPEN = '[Exact identifiers from the rendered context above (paths, ids, versions, numbers) — quote these verbatim instead of transcribing them from the image: ';
+/**
+ * Variant used when at least one token repeats — explains the ×N annotation so the
+ * model can answer tally questions from the sheet instead of counting glyph rows.
+ */
+const OPEN_COUNTS = '[Exact identifiers from the rendered context above (paths, ids, versions, numbers) — quote these verbatim instead of transcribing them from the image; ×N marks a token that occurs N times within the imaged content: ';
 const OPEN_COMPACT = '[Exact rendered identifiers—quote verbatim: ';
 const OPEN_COMPACT_COUNTS = '[Exact rendered identifiers—quote verbatim; ×N=count: ';
 
@@ -258,8 +359,10 @@ export function factSheetTextFromTokens(tokens: string[]): string {
   return tokens.length > 0 ? OPEN + tokens.join(' · ') + ']' : '';
 }
 
-/** Build the one-line fact-sheet string from token+count entries. Byte-identical to
- *  `factSheetTextFromTokens` when no token repeats, so existing sheets stay cache-stable. */
+/**
+ * Build the one-line fact-sheet string from token+count entries. Byte-identical to
+ * `factSheetTextFromTokens` when no token repeats, so existing sheets stay cache-stable.
+ */
 export function factSheetTextFromEntries(
   entries: readonly FactSheetEntry[],
   format: FactSheetFormat = 'full',
@@ -273,15 +376,56 @@ export function factSheetTextFromEntries(
   return opener + body + ']';
 }
 
-/** One-line fact-sheet string for `text`, or `''` when nothing notable was found.
- *  Single path for slab, history, and tool results: page long text so early-turn
- *  ids are not dropped by MAX_SCAN. Short text is one page (same as before). */
+function renderEntriesWithCoverage(
+  text: string,
+  entries: readonly FactSheetEntry[],
+  format: FactSheetFormat,
+  coveredText?: string | ReadonlySet<string>,
+): string {
+  if (
+    coveredText === undefined ||
+    (typeof coveredText === 'string' ? coveredText.length === 0 : coveredText.size === 0)
+  ) {
+    return factSheetTextFromEntries(entries, format);
+  }
+  const covered = typeof coveredText === 'string'
+    ? (token: string) => coveredText.includes(token)
+    : (token: string) => coveredText.has(token);
+  return factSheetTextFromEntries(entries.filter((entry) => {
+    if (!covered(entry.token)) return true;
+    const first = text.indexOf(entry.token);
+    return text.indexOf(entry.token, first + entry.token.length) !== -1;
+  }), format);
+}
+
+/**
+ * One-line fact-sheet string for `text`, or `''` when nothing notable was found.
+ * Single path for slab, history, and tool results: page-long text so early-turn
+ * ids are not dropped by MAX_SCAN. Short text is one page (same as before).
+ */
 export function factSheetText(text: string, format: FactSheetFormat = 'full', coveredText?: string | ReadonlySet<string>): string {
   if (!text) return '';
   return prepareFactSheet(text, format)(coveredText);
 }
 
-/** Extract once; coverage remains an emission-time input, never cached state. */
+/**
+ * Digest-memoized async equivalent of `factSheetText`. Retains only SHA-256 digests
+ * and bounded FactSheetEntry lists (never raw prompt text), skipping repeated regex
+ * scans across unchanged static slabs, sealed history pages, and tool results.
+ */
+export async function factSheetTextCached(
+  text: string,
+  format: FactSheetFormat = 'full',
+  coveredText?: string | ReadonlySet<string>,
+): Promise<string> {
+  if (!text) return '';
+  const entries = await extractFactSheetEntriesCached(text);
+  return renderEntriesWithCoverage(text, entries, format, coveredText);
+}
+
+/**
+ * Extract once; coverage remains an emission-time input, never cached state.
+ */
 export function prepareFactSheet(text: string, format: FactSheetFormat = 'full'): (coveredText?: string | ReadonlySet<string>) => string {
   if (!text) return () => '';
   const entries = text.length <= MAX_SCAN
@@ -289,14 +433,12 @@ export function prepareFactSheet(text: string, format: FactSheetFormat = 'full')
     : extractFactSheetEntriesAllPages(text, FACTSHEET_PAGE_CHARS).kept;
   const full = factSheetTextFromEntries(entries, format);
   return (coveredText) => {
-    if (coveredText === undefined || (typeof coveredText === 'string' ? coveredText.length === 0 : coveredText.size === 0)) return full;
-    return factSheetTextFromEntries(entries.filter((entry) => {
-      const covered = typeof coveredText === 'string'
-        ? coveredText.includes(entry.token)
-        : coveredText.has(entry.token);
-      if (!covered) return true;
-      const first = text.indexOf(entry.token);
-      return text.indexOf(entry.token, first + entry.token.length) !== -1;
-    }), format);
+    if (
+      coveredText === undefined ||
+      (typeof coveredText === 'string' ? coveredText.length === 0 : coveredText.size === 0)
+    ) {
+      return full;
+    }
+    return renderEntriesWithCoverage(text, entries, format, coveredText);
   };
 }

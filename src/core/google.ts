@@ -8,6 +8,7 @@
 import { countTokens as o200kCountTokens } from 'gpt-tokenizer/encoding/o200k_base';
 import {
   READABLE_CHARS_PER_IMAGE,
+  countRenderedPages,
   neutralizeSentinel,
   reflow,
   renderTextToPngs,
@@ -29,7 +30,7 @@ import {
   COMPACT_HISTORY_TRANSCRIPT_OUTRO,
   pinnedRequestBlock,
 } from './openai.js';
-import { factSheetText } from './factsheet.js';
+import { factSheetTextCached } from './factsheet.js';
 import { stripSchemaDescriptions } from './schema-strip.js';
 import { relocateGooglePins } from './pin.js';
 import { compactPreview, verbatimTaskText } from './history.js';
@@ -460,6 +461,25 @@ function googleHistoryUnit(content: GoogleContent, index: number): GoogleHistory
   };
 }
 
+/**
+ * File-reading tools whose outputs are commonly quoted verbatim by an immediately
+ * following edit tool (`edit_file`, `Edit`, `replace`). Keeping them as native text
+ * in the live tail avoids OCR/whitespace misses while a file is actively being edited;
+ * once those turns age into collapsed history, `planGoogleHistory` still compresses them.
+ */
+const EXACT_TEXT_TOOL_NAMES = new Set([
+  'read',
+  'read_file',
+  'view_file',
+  'file_read',
+  'get_file_contents',
+]);
+
+function isExactTextTool(name: string): boolean {
+  const bare = name.includes(':') ? name.slice(name.lastIndexOf(':') + 1) : name;
+  return EXACT_TEXT_TOOL_NAMES.has(bare.toLowerCase());
+}
+
 async function compressGoogleToolResults(
   contents: GoogleContent[],
   modelName: string,
@@ -521,6 +541,10 @@ async function compressGoogleToolResults(
       }
 
       const name = typeof response.name === 'string' ? response.name : 'tool';
+      if (isExactTextTool(name)) {
+        rewrittenParts.push(rawPart);
+        continue;
+      }
       const compact = compactSlabWhitespace(raw);
       const safe = neutralizeSentinel(compact);
       const packed = options.reflow !== false ? reflow(safe) ?? safe : safe;
@@ -544,7 +568,7 @@ async function compressGoogleToolResults(
         (sum, image) => sum + geminiVisionTokens(modelName, image.width, image.height),
         0,
       );
-      const sheet = factSheetText(raw, profile.factSheetFormat);
+      const sheet = await factSheetTextCached(raw, profile.factSheetFormat);
       const pointer = `The completed ${name} tool result is rendered in the attached image part(s).` +
         (sheet ? `\n${sheet}` : '');
       const textTokens = googleTextTokens(raw);
@@ -619,6 +643,54 @@ function googleClosedBoundary(
   }
   return lastClosed;
 }
+interface SealedEpochMemo {
+  readonly spanCount: number;
+  readonly witnessSpans: number;
+  readonly pageCount: number;
+  readonly witnessHash: string;
+  readonly nextChainKey: string;
+}
+
+const SEALED_EPOCH_DOMAIN = 'pxpipe/google-sealed-epoch/v1\n';
+const MAX_SEALED_EPOCH_CACHE = 2048;
+const sealedEpochEncoder = new TextEncoder();
+const sealedEpochCache = new Map<string, SealedEpochMemo>();
+
+async function googleEpochDigest(payload: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', sealedEpochEncoder.encode(payload));
+  const bytes = new Uint8Array(digest);
+  let hex = '';
+  for (let i = 0; i < 16; i++) hex += bytes[i]!.toString(16).padStart(2, '0');
+  return hex;
+}
+
+function buildSealedWitnessPayload(
+  spanTexts: readonly string[],
+  spanIdx: number,
+  spanCount: number,
+  witnessSpans: number,
+): string {
+  let out = `${SEALED_EPOCH_DOMAIN}witness:${spanCount}:${witnessSpans}\n`;
+  for (let s = spanIdx; s < spanIdx + witnessSpans; s++) {
+    const st = spanTexts[s]!;
+    out += `${st.length}:${st}\n`;
+  }
+  return out;
+}
+
+function putSealedEpochMemo(key: string, memo: SealedEpochMemo): void {
+  if (sealedEpochCache.has(key)) sealedEpochCache.delete(key);
+  sealedEpochCache.set(key, memo);
+  while (sealedEpochCache.size > MAX_SEALED_EPOCH_CACHE) {
+    const oldest = sealedEpochCache.keys().next().value;
+    if (oldest === undefined) break;
+    sealedEpochCache.delete(oldest);
+  }
+}
+
+export function clearGoogleSealedEpochCache(): void {
+  sealedEpochCache.clear();
+}
 
 async function planGoogleHistory(
   contents: GoogleContent[],
@@ -633,9 +705,7 @@ async function planGoogleHistory(
   // chat, the active user turn is already in the kept tail, so collapse from turn 0.
   const userTurns: number[] = [];
   for (let i = 0; i < units.length; i++) {
-    if (units[i]?.userText !== undefined) {
-      userTurns.push(i);
-    }
+    if (units[i]!.userText !== undefined) userTurns.push(i);
   }
   const start = userTurns.length === 1 && userTurns[0] === 0 ? 1 : 0;
   const boundary = googleClosedBoundary(units, start, cutoff);
@@ -644,70 +714,237 @@ async function planGoogleHistory(
   const eligibleTokens = selected.reduce((sum, unit) => sum + unit.baselineTokens, 0);
   if (eligibleTokens < profile.history.minCollapseTokens) return null;
 
-  // Seal threshold for each immutable Google history chunk (~85% of one full
-  // 1568x728 page). Sealing slightly below READABLE_CHARS_PER_IMAGE keeps each
-  // chunk on a single dense page while leaving the unsealed remainder as native
-  // text so previously sealed chunks stay byte-identical for Gemini's implicit
-  // prefix cache.
-  const GOOGLE_CHUNK_SEAL_CHARS = Math.floor(READABLE_CHARS_PER_IMAGE * 0.85);
+  // Partition selected units into minimal tool-call-closed spans before any opaque barrier.
+  // Every prefix of spans is guaranteed closed under googleClosedBoundary.
+  const spans: Array<{ start: number; end: number; baselineTokens: number }> = [];
+  const open = new Map<string, number>();
+  let spanStart = 0;
+  let spanTokens = 0;
+  for (let i = 0; i < selected.length; i++) {
+    const unit = selected[i]!;
+    if (unit.opaque) break;
+    spanTokens += unit.baselineTokens;
+    for (const name of unit.closes) {
+      const count = open.get(name) ?? 0;
+      if (count <= 1) open.delete(name);
+      else open.set(name, count - 1);
+    }
+    for (const name of unit.opens) {
+      open.set(name, (open.get(name) ?? 0) + 1);
+    }
+    if (open.size === 0) {
+      spans.push({ start: spanStart, end: i + 1, baselineTokens: spanTokens });
+      spanStart = i + 1;
+      spanTokens = 0;
+    }
+  }
+  if (spans.length === 0) return null;
 
-  // Admit only complete sealed chunks whose rendered pages fit. Leave any
-  // unsealed trailing remainder native until it crosses GOOGLE_CHUNK_SEAL_CHARS
-  // at a closed tool boundary so previously sealed chunks stay byte-identical
-  // across turns for Gemini's implicit prefix cache.
-  const chunks: GoogleHistoryChunk[] = [];
+  const spanTexts = spans.map((sp) =>
+    selected
+      .slice(sp.start, sp.end)
+      .map((unit) => unit.text)
+      .filter(Boolean)
+      .join('\n\n'),
+  );
+  const measureSpanSlice = (fromSpan: number, toSpanExclusive: number) => {
+    const raw = spanTexts.slice(fromSpan, toSpanExclusive).filter(Boolean).join('\n\n');
+    const safe = neutralizeSentinel(raw);
+    const rendered = reflowEnabled ? reflow(safe) ?? safe : safe;
+    const pages = countRenderedPages(
+      rendered,
+      profile.stripCols,
+      READABLE_CHARS_PER_IMAGE,
+      profile.style,
+      profile.maxHeightPx,
+    );
+    return { raw, rendered, pages };
+  };
+
+  // Seal complete 1-page epochs from the front so every sealed PNG (and its paired
+  // prefix) stays byte-identical across subsequent turns, preserving both render_cache
+  // and Gemini's implicit prefix cache without 40px overflow slivers.
+  const perSegmentFactSheet = profile.history.factSheetScope === 'per-segment';
   const admitted: GoogleHistoryUnit[] = [];
+  const chunks: GoogleHistoryChunk[] = [];
   const images: RenderedImage[] = [];
   const imageSources: string[] = [];
-  const minChunkTurns = 8;
-  let cursor = 0;
-  while (cursor < selected.length && images.length < profile.history.maxImages) {
+  const initialQuantizeUnits = 8;
+  const admitChunk = async (
+    chunkStart: number,
+    chunkEnd: number,
+    chunkImages: RenderedImage[],
+    raw: string,
+  ): Promise<void> => {
+    const factSheet = perSegmentFactSheet
+      ? await factSheetTextCached(raw, profile.factSheetFormat)
+      : '';
+    const chunkSources = chunkImages.map(() => raw);
+    admitted.push(...selected.slice(chunkStart, chunkEnd));
+    chunks.push({ images: chunkImages, imageSources: chunkSources, text: raw, factSheet });
+    images.push(...chunkImages);
+    imageSources.push(...chunkSources);
+  };
+
+  let chainKey = await googleEpochDigest(
+    `${SEALED_EPOCH_DOMAIN}root:${profile.stripCols}:${profile.maxHeightPx}:${reflowEnabled ? 1 : 0}:${JSON.stringify(profile.style)}`,
+  );
+  let spanIdx = 0;
+  while (spanIdx < spans.length && images.length < profile.history.maxImages) {
     const remaining = profile.history.maxImages - images.length;
-    let targetEnd = -1;
-    let accruedChars = 0;
-    for (let i = cursor; i < selected.length; i++) {
-      accruedChars += selected[i]!.text.length + 2;
-      if (i + 1 >= cursor + minChunkTurns && accruedChars >= GOOGLE_CHUNK_SEAL_CHARS) {
-        const closed = googleClosedBoundary(selected, cursor, i + 1) + 1;
-        if (closed > cursor) {
-          targetEnd = closed;
-          break;
-        }
+    const chunkStart = spans[spanIdx]!.start;
+    const firstSpanText = spanTexts[spanIdx]!;
+    const firstSpanDigest = await googleEpochDigest(
+      `${SEALED_EPOCH_DOMAIN}span:${firstSpanText.length}\n${firstSpanText}`,
+    );
+    const lookupKey = `${chainKey}:${firstSpanDigest}`;
+    const memo = sealedEpochCache.get(lookupKey);
+    if (memo !== undefined && spanIdx + memo.witnessSpans <= spans.length) {
+      const actualWitnessHash = await googleEpochDigest(
+        buildSealedWitnessPayload(spanTexts, spanIdx, memo.spanCount, memo.witnessSpans),
+      );
+      if (actualWitnessHash === memo.witnessHash) {
+        putSealedEpochMemo(lookupKey, memo);
+        if (memo.pageCount > remaining) break;
+        const sealedRaw = spanTexts
+          .slice(spanIdx, spanIdx + memo.spanCount)
+          .filter(Boolean)
+          .join('\n\n');
+        const safe = neutralizeSentinel(sealedRaw);
+        const rendered = reflowEnabled ? reflow(safe) ?? safe : safe;
+        const cachedImages = await renderTextToPngs(
+          rendered,
+          profile.stripCols,
+          profile.style,
+          profile.maxHeightPx,
+        );
+        if (cachedImages.length === 0 || cachedImages.length > remaining) break;
+        const sealedEnd = spans[spanIdx + memo.spanCount - 1]!.end;
+        await admitChunk(chunkStart, sealedEnd, cachedImages, sealedRaw);
+        spanIdx += memo.spanCount;
+        chainKey = memo.nextChainKey;
+        continue;
       }
     }
-    if (targetEnd <= cursor) break;
-    let candidateEnd = googleClosedBoundary(selected, cursor, targetEnd) + 1;
-    let accepted = false;
-    while (candidateEnd > cursor) {
-      const chunk = selected.slice(cursor, candidateEnd);
-      const chunkText = chunk.map((unit) => unit.text).filter(Boolean).join('\n\n');
-      const safe = neutralizeSentinel(chunkText);
-      const renderedText = reflowEnabled ? reflow(safe) ?? safe : safe;
+
+    const firstEnd = spans[spanIdx]!.end;
+    const first = measureSpanSlice(spanIdx, spanIdx + 1);
+    if (first.pages > 1) {
+      // Single minimal closed span exceeds 1 page by itself; admit whole if budget allows.
+      if (first.pages > remaining) break;
       const chunkImages = await renderTextToPngs(
-        renderedText,
+        first.rendered,
         profile.stripCols,
         profile.style,
         profile.maxHeightPx,
       );
-      if (chunkImages.length > 0 && chunkImages.length <= remaining) {
-        const chunkFactSheet = factSheetText(chunkText, profile.factSheetFormat) ?? '';
-        const chunkImageSources = chunkImages.map(() => chunkText);
-        chunks.push({
-          images: chunkImages,
-          imageSources: chunkImageSources,
-          text: chunkText,
-          factSheet: chunkFactSheet,
-        });
-        admitted.push(...chunk);
-        images.push(...chunkImages);
-        imageSources.push(...chunkImageSources);
-        cursor = candidateEnd;
-        accepted = true;
-        break;
-      }
-      candidateEnd = googleClosedBoundary(selected, cursor, candidateEnd - 1) + 1;
+      if (chunkImages.length === 0 || chunkImages.length > remaining) break;
+      const witnessHash = await googleEpochDigest(buildSealedWitnessPayload(spanTexts, spanIdx, 1, 1));
+      const nextChainKey = await googleEpochDigest(`${SEALED_EPOCH_DOMAIN}chain:${chainKey}:${witnessHash}`);
+      putSealedEpochMemo(lookupKey, {
+        spanCount: 1,
+        witnessSpans: 1,
+        pageCount: chunkImages.length,
+        witnessHash,
+        nextChainKey,
+      });
+      await admitChunk(chunkStart, firstEnd, chunkImages, first.raw);
+      spanIdx++;
+      chainKey = nextChainKey;
+      continue;
     }
-    if (!accepted) break;
+
+    // Exponentially bracket the first span index that spills onto a 2nd page.
+    let lo = spanIdx + 1;
+    let hi = spanIdx + 1;
+    let step = 1;
+    while (hi < spans.length) {
+      const probe = Math.min(spans.length, spanIdx + step);
+      if (probe > lo) {
+        const probePages = measureSpanSlice(spanIdx, probe).pages;
+        if (probePages <= 1) {
+          lo = probe;
+          hi = probe;
+        } else {
+          hi = probe;
+          break;
+        }
+      }
+      if (probe === spans.length) break;
+      step *= 2;
+    }
+
+    if (lo === spans.length) {
+      // Remaining closed spans do not fill a full page yet.
+      // Once >=1 full page is sealed, keep the trailing partial page as native turns until
+      // enough turns accumulate to seal the next full page (zero per-turn PNG churn).
+      if (images.length > 0) break;
+      // Before Page 0 fills, admit once minCollapseTokens is met and quantize growth on an
+      // append-only 8-unit grid so intermediate turns still hit render_cache + prefix cache.
+      let accTokens = 0;
+      let minSpanIdx = -1;
+      for (let s = 0; s < spans.length; s++) {
+        accTokens += spans[s]!.baselineTokens;
+        if (spans[s]!.end >= 4 && accTokens >= profile.history.minCollapseTokens) {
+          minSpanIdx = s;
+          break;
+        }
+      }
+      if (minSpanIdx === -1) return null;
+      const baseUnits = spans[minSpanIdx]!.end;
+      const availUnits = spans[spans.length - 1]!.end;
+      const targetUnits = baseUnits + Math.floor((availUnits - baseUnits) / initialQuantizeUnits) * initialQuantizeUnits;
+      let qSpanIdx = minSpanIdx;
+      while (qSpanIdx + 1 < spans.length && spans[qSpanIdx + 1]!.end <= targetUnits) {
+        qSpanIdx++;
+      }
+      const qEnd = spans[qSpanIdx]!.end;
+      const qSlice = measureSpanSlice(spanIdx, qSpanIdx + 1);
+      const qImages = await renderTextToPngs(
+        qSlice.rendered,
+        profile.stripCols,
+        profile.style,
+        profile.maxHeightPx,
+      );
+      if (qImages.length > 0 && qImages.length <= remaining) {
+        await admitChunk(chunkStart, qEnd, qImages, qSlice.raw);
+      }
+      break;
+    }
+
+    // Binary-search (lo, hi) for the exact maximal closed span that seals 1 full page.
+    let left = lo;
+    let right = hi;
+    while (right - left > 1) {
+      const mid = (left + right) >> 1;
+      const midPages = measureSpanSlice(spanIdx, mid).pages;
+      if (midPages <= 1) left = mid;
+      else right = mid;
+    }
+    const spanCount = left - spanIdx;
+    const sealedEnd = spans[left - 1]!.end;
+    const sealed = measureSpanSlice(spanIdx, left);
+    const sealedImages = await renderTextToPngs(
+      sealed.rendered,
+      profile.stripCols,
+      profile.style,
+      profile.maxHeightPx,
+    );
+    if (sealedImages.length === 0 || sealedImages.length > remaining) break;
+    const witnessHash = await googleEpochDigest(
+      buildSealedWitnessPayload(spanTexts, spanIdx, spanCount, spanCount + 1),
+    );
+    const nextChainKey = await googleEpochDigest(`${SEALED_EPOCH_DOMAIN}chain:${chainKey}:${witnessHash}`);
+    putSealedEpochMemo(lookupKey, {
+      spanCount,
+      witnessSpans: spanCount + 1,
+      pageCount: sealedImages.length,
+      witnessHash,
+      nextChainKey,
+    });
+    await admitChunk(chunkStart, sealedEnd, sealedImages, sealed.raw);
+    spanIdx = left;
+    chainKey = nextChainKey;
   }
 
   if (admitted.length < 4 || images.length === 0) return null;
@@ -718,16 +955,13 @@ async function planGoogleHistory(
     (sum, image) => sum + geminiVisionTokens(modelName, image.width, image.height),
     0,
   );
-  const factSheet = chunks.map((c) => c.factSheet).filter(Boolean).join('\n\n');
+  const factSheet = perSegmentFactSheet
+    ? chunks.map((c) => c.factSheet).filter(Boolean).join('\n\n')
+    : await factSheetTextCached(text, profile.factSheetFormat);
   const compactFraming = profile.history.framing === 'compact';
   const intro = compactFraming ? COMPACT_HISTORY_TRANSCRIPT_INTRO : HISTORY_TRANSCRIPT_INTRO;
   const outro = compactFraming ? COMPACT_HISTORY_TRANSCRIPT_OUTRO : HISTORY_TRANSCRIPT_OUTRO;
   const endExclusive = start + admitted.length;
-
-  // Identify the active user request: the latest human user turn, plus any
-  // preceding user turn(s) that were not yet answered by a completed assistant
-  // prose turn (no tool calls) or that the latest user turn interjected into
-  // mid-work.
   const activeUserIndices: number[] = [];
   if (userTurns.length > 0) {
     const lastUserIdx = userTurns[userTurns.length - 1]!;
@@ -945,6 +1179,7 @@ export async function transformGoogleGenerateContent(
 
   if (combinedRaw) {
     const combined = compactSlabWhitespace(combinedRaw).trimEnd();
+    info.systemSha8 = await sha8(combined);
     const reflowNote = options.reflow !== false
       ? ' The glyph ↵ (U+21B5) marks an original hard line break in content; treat it as a real newline.'
       : '';
@@ -967,7 +1202,7 @@ export async function transformGoogleGenerateContent(
       googleTextTokens(authorityText)
         + Math.max(0, toolRewrite.originalTokens - toolRewrite.rewrittenTokens),
     );
-    fsText = factSheetText(combinedRaw, profile.factSheetFormat);
+      fsText = await factSheetTextCached(combinedRaw, profile.factSheetFormat);
     const nativeText = SYSTEM_POINTER + (fsText ?? '');
     nativeInjectedTokens = Math.ceil(nativeText.length / 3.5);
 
@@ -999,19 +1234,39 @@ export async function transformGoogleGenerateContent(
       return { body: pinBody, info: createDefaultInfo(modelName) };
     }
   }
+  for (const content of originalContents) {
+    if (content.role === 'model' || !Array.isArray(content.parts)) continue;
+    const textParts: string[] = [];
+    for (const rawPart of content.parts) {
+      const part = record(rawPart);
+      if (part && typeof part.text === 'string' && !part.thought) {
+        textParts.push(part.text);
+      }
+    }
+    const prompt = extractGoogleUserPrompt(textParts);
+    if (prompt?.text) {
+      info.firstUserSha8 = await sha8(prompt.text.slice(0, 4096));
+      break;
+    }
+  }
 
   const historyPlan = options.collapseHistory === false
     ? null
     : await planGoogleHistory(originalContents, modelName, options.reflow !== false);
   let contents = originalContents;
   if (historyPlan) {
-    const compactFraming = resolveGeminiProfile(modelName).history.framing === 'compact';
+    const compactFraming = profile.history.framing === 'compact';
     const intro = compactFraming ? COMPACT_HISTORY_TRANSCRIPT_INTRO : HISTORY_TRANSCRIPT_INTRO;
     const outro = compactFraming ? COMPACT_HISTORY_TRANSCRIPT_OUTRO : HISTORY_TRANSCRIPT_OUTRO;
     const historyParts: GooglePart[] = [{ text: intro }];
-    for (const chunk of historyPlan.chunks) {
-      historyParts.push(...chunk.images.map(imagePart));
-      if (chunk.factSheet) historyParts.push({ text: chunk.factSheet });
+    if (profile.history.factSheetScope === 'per-segment') {
+      for (const chunk of historyPlan.chunks) {
+        historyParts.push(...chunk.images.map(imagePart));
+        if (chunk.factSheet) historyParts.push({ text: chunk.factSheet });
+      }
+    } else {
+      historyParts.push(...historyPlan.images.map(imagePart));
+      if (historyPlan.factSheet) historyParts.push({ text: historyPlan.factSheet });
     }
     historyParts.push({ text: outro });
     if (historyPlan.pinnedUserText) {

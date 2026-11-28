@@ -14,7 +14,7 @@
 import type { CacheControl, ContentBlock, ImageBlock, Message, TextBlock, ToolUseBlock, ToolResultBlock } from './types.js';
 import type { RenderedImage } from './render.js';
 import { DENSE_CONTENT_CHARS_PER_IMAGE, DENSE_CONTENT_COLS, maxCharsPerImage, DENSE_RENDER_STYLE, MAX_HEIGHT_PX, neutralizeSentinel, reflow, renderTextToPngsWithCharLimit, roleSlotSegment, SLOT_MARK_ASSISTANT, SLOT_MARK_USER, type RenderStyle } from './render.js';
-import { factSheetText } from './factsheet.js';
+import { factSheetTextCached } from './factsheet.js';
 import { bytesToBase64 } from './png.js';
 
 /**
@@ -1014,7 +1014,7 @@ export async function collapseHistory(
     return { messages, info };
   }
   const latestUserPointer = latestCollapsedUserPointer(messages, collapseLen, protectedPrefix);
-  const historyFactSheet = factSheetText(text);
+  const historyFactSheet = await factSheetTextCached(text);
   const syntheticContent: ContentBlock[] = [
     { type: 'text', text: HISTORY_SYNTHETIC_INTRO },
     ...blocks,

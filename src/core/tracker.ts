@@ -188,8 +188,11 @@ export interface TrackEvent {
   baseline_cacheable_tokens?: number;
   /** Probe outcome. Dashboards must only attribute "$ saved" to rows where status === 'ok'. */
   baseline_probe_status?: 'ok' | 'partial' | 'failed';
-  /** Why the baseline probe failed (HTTP status + upstream error snippet). Present only on failure. */
+  /** Why the baseline probe failed (HTTP status + error type, no raw body). Present only on failure. */
   baseline_probe_error?: string;
+  /** Server-side thread continuation: the body (and so baseline_tokens) is the delta only,
+   *  while provider usage includes the server-held thread. Probe status is 'partial'. */
+  thread_continue?: boolean;
 
   // Errors:
   error?: string;
@@ -360,6 +363,7 @@ export function toTrackEvent(ev: ProxyEvent): TrackEvent {
     if (info.baselineProbeError !== undefined) {
       out.baseline_probe_error = info.baselineProbeError;
     }
+    if (info.threadContinue) out.thread_continue = true;
   }
   if (env) {
     if (env.cwd) out.cwd = env.cwd;

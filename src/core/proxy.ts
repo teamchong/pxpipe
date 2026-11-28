@@ -10,6 +10,7 @@ import { isAnthropicMessagesPath, isPxpipeSupportedGptModel, isPxpipeSupportedMo
 import {
   buildBaselineCountTokensBody,
   buildCacheablePrefixCountTokensBody,
+  isThreadContinuation,
 } from './measurement.js';
 import type { Usage } from './types.js';
 import {
@@ -1339,9 +1340,11 @@ function isCanonicalOpenAIPath(pathname: string, headers: Headers, hasOpenAIKey:
 /** anthropic-beta values count_tokens has rejected in this process. The client
  *  (e.g. Claude Code) may send betas that /v1/messages accepts but
  *  /v1/messages/count_tokens does not; we learn them from the 400 and drop them. */
+const MAX_COUNT_TOKENS_REJECTED_BETAS = 64;
 const countTokensRejectedBetas = new Set<string>();
 
 const REJECTED_BETA_RE = /Unexpected value\(s\) (.+?) for the `anthropic-beta` header/;
+const SAFE_ERROR_TOKEN_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 
 /** Extract the beta names a count_tokens 400 complained about (backtick-quoted). */
 export function parseRejectedBetas(errorBody: string): string[] {
@@ -1352,7 +1355,31 @@ export function parseRejectedBetas(errorBody: string): string[] {
   } catch { /* not JSON — scan raw text */ }
   const m = REJECTED_BETA_RE.exec(msg);
   if (!m) return [];
-  return [...(m[1] ?? "").matchAll(/`([^`]+)`/g)].map((x) => (x[1] ?? "").trim()).filter(Boolean);
+  return [...(m[1] ?? '').matchAll(/`([^`]+)`/g)]
+    .map((x) => (x[1] ?? '').trim())
+    .filter((b) => b.length > 0 && b.length <= 128);
+}
+
+/** Remember a rejected beta with a hard cap so a long-running proxy cannot grow unboundedly. */
+export function rememberRejectedBeta(beta: string): boolean {
+  if (countTokensRejectedBetas.has(beta)) return false;
+  if (countTokensRejectedBetas.size >= MAX_COUNT_TOKENS_REJECTED_BETAS) {
+    const oldest = countTokensRejectedBetas.values().next().value;
+    if (oldest !== undefined) countTokensRejectedBetas.delete(oldest);
+  }
+  countTokensRejectedBetas.add(beta);
+  return true;
+}
+
+/** Format a count_tokens HTTP failure as status + safe error.type only (never raw upstream text). */
+export function formatCountTokensHttpError(status: number, errorBody: string): string {
+  try {
+    const j = JSON.parse(errorBody) as { error?: { type?: unknown } };
+    if (typeof j?.error?.type === 'string' && SAFE_ERROR_TOKEN_RE.test(j.error.type)) {
+      return `http_${status}:${j.error.type}`;
+    }
+  } catch { /* non-JSON body — keep status only */ }
+  return `http_${status}`;
 }
 
 function dropRejectedBetas(headers: Headers): void {
@@ -1387,19 +1414,19 @@ async function countTokensUpstream(
     if (res.status === 400 && !retried) {
       const text = await res.text().catch(() => '');
       const rejected = parseRejectedBetas(text);
-      if (rejected.length && rejected.some((b) => !countTokensRejectedBetas.has(b))) {
-        for (const b of rejected) countTokensRejectedBetas.add(b);
+      let learned = false;
+      for (const b of rejected) {
+        if (rememberRejectedBeta(b)) learned = true;
+      }
+      if (learned) {
         return countTokensUpstream(countTokensUrl, body, headers, onError, true);
       }
-      onError?.(`http_400${text ? ` ${text.slice(0, 300)}` : ''}`);
+      onError?.(formatCountTokensHttpError(400, text));
       return null;
     }
     if (!res.ok) {
-      // Record why the probe failed so a 'failed' row is diagnosable. Error bodies
-      // are Anthropic error JSON (type + message), never request content or credentials.
-      let detail = '';
-      try { detail = (await res.text()).slice(0, 300); } catch { /* ignore */ }
-      onError?.(`http_${res.status}${detail ? ` ${detail}` : ''}`);
+      const text = await res.text().catch(() => '');
+      onError?.(formatCountTokensHttpError(res.status, text));
       return null;
     }
     const json = (await res.json()) as { input_tokens?: unknown };
@@ -1407,7 +1434,12 @@ async function countTokensUpstream(
     onError?.('no_input_tokens_in_response');
     return null;
   } catch (e) {
-    onError?.(`fetch_error ${(e as Error)?.name ?? ''}: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+    const errName = (e as Error)?.name;
+    onError?.(
+      typeof errName === 'string' && SAFE_ERROR_TOKEN_RE.test(errName)
+        ? `fetch_error:${errName}`
+        : 'fetch_error',
+    );
     return null;
   }
 }
@@ -1697,9 +1729,13 @@ let responseContentType: string | undefined;
             if (baselineProbeError) info.baselineProbeError = baselineProbeError;
           } else if (cacheableExpected && cacheableResolved === null) {
             info.baselineProbeStatus = 'partial'; // dashboard excludes row; must not treat as cacheable=0
+          } else if (threadContinue) {
+            // Delta-only baseline vs full-thread usage: rollups must exclude the row.
+            info.baselineProbeStatus = 'partial';
           } else {
             info.baselineProbeStatus = 'ok';
           }
+          if (threadContinue) info.threadContinue = true;
         }
         // The Messages compatibility response exposes Anthropic's disjoint
         // usage buckets to the client. Dashboard accounting still needs the
@@ -1793,6 +1829,9 @@ let responseContentType: string | undefined;
     let baselinePromise: Promise<number | null> | undefined;
     let baselineCacheablePromise: Promise<number | null> | undefined;
     let baselineStatusApplies = false;
+    // Server-side thread continuation: the probe sees only the delta, while usage
+    // bills the server-held thread too, so the pair is not a counterfactual.
+    let threadContinue = false;
     let responsesStreaming = false;
 
     if (bypass && isOpenAIResponsesWire
@@ -1937,7 +1976,12 @@ let responseContentType: string | undefined;
               ? await transformOpenAIChatCompletions(bodyIn, effectiveOpts)
               : await transformOpenAIResponses(bodyIn, effectiveOpts);
         transformMs = Date.now() - tTransform;
-        if (isGoogle && r.info.compressed) {
+        // Cloud Code PA (/v1internal:*) does not accept the Gemini Developer API :countTokens
+        // payload shapes; probing it blocks every compressed turn for up to COUNT_TOKENS_TIMEOUT_MS
+        // (30s) while uploading both the raw and imaged bodies twice before always failing.
+        // Local profitability from transformGoogleGenerateContent still gates compression.
+        const isCloudCodePa = url.pathname.startsWith('/v1internal:');
+        if (isGoogle && r.info.compressed && !isCloudCodePa) {
           const countHeaders = applyGatewayHeaders(filterHeaders(req.headers, STRIP_REQ_HEADERS));
           countHeaders.set('content-type', 'application/json');
           const countUrl = new URL(
@@ -2003,6 +2047,7 @@ let responseContentType: string | undefined;
 
         if (isMessages && messagesAnthropic) {
           baselineStatusApplies = true;
+          threadContinue = isThreadContinuation(bodyIn);
           // Probes fire on the ORIGINAL body before the main forward so all three overlap.
           // count_tokens is not billed; ~30-80ms latency is hidden by the main forward.
           const ctBody = buildBaselineCountTokensBody(bodyIn);

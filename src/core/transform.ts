@@ -823,18 +823,45 @@ export interface TransformInfo {
 
 // --- helpers ---------------------------------------------------------------
 
-/** Extract (text, remainder) from a system field that may be string or block list. */
+function isStandaloneOAuthIdentity(text: string): boolean {
+  return OAUTH_IDENTITIES.includes(text.trim());
+}
+
+function isBillingOnlyBlock(text: string): boolean {
+  if (!text.includes('x-anthropic-billing-header:')) return false;
+  const { kept, body } = stripBillingLine(text);
+  return kept !== null && body.trim() === '';
+}
+
+/**
+ * Extract (text, remainder) from a system field that may be a string or block
+ * list. Anthropic's `cache_control` marks a prefix, not individual blocks: every
+ * text block at or before the last `cache_control` marker sits inside the cached
+ * prefix and gets absorbed into the slab, even when intermediate blocks carry no
+ * marker of their own (e.g. OpenCode marks only the first and last system blocks
+ * while leaving project instructions unmarked in between). Text blocks after the
+ * last marker are genuinely appended un-cached blocks and stay live in `kept`.
+ * Standalone OAuth identity blocks and billing-only blocks always stay in `kept`
+ * so the caller can re-emit the identity first and excise the billing line
+ * without introducing separator drift into the cached slab text.
+ */
 function extractSystemText(sys: SystemField | undefined): { text: string; kept: SystemField } {
   if (sys == null) return { text: '', kept: [] };
   if (typeof sys === 'string') return { text: sys, kept: '' };
-  const hasCacheControlledText = sys.some(
-    (block) => block && block.type === 'text' && block.cache_control !== undefined,
-  );
+  let lastCachedTextIdx = -1;
+  for (let i = sys.length - 1; i >= 0; i--) {
+    const block = sys[i];
+    if (block && typeof block === 'object' && block.type === 'text' && block.cache_control !== undefined) {
+      lastCachedTextIdx = i;
+      break;
+    }
+  }
   const textParts: string[] = [];
   const kept: SystemField = [];
-  for (const block of sys) {
+  for (const [i, block] of sys.entries()) {
     if (block && typeof block === 'object' && block.type === 'text') {
-      if (!hasCacheControlledText || block.cache_control !== undefined) {
+      const inCachedPrefix = lastCachedTextIdx < 0 || i <= lastCachedTextIdx;
+      if (inCachedPrefix && !isStandaloneOAuthIdentity(block.text) && !isBillingOnlyBlock(block.text)) {
         textParts.push(block.text);
       } else {
         kept.push(block);
@@ -864,13 +891,26 @@ function liftIdentityBlock(kept: SystemField): { identity?: string; kept: System
   return { identity, kept: rest };
 }
 
+/**
+ * Find the last `cache_control` marker in `sys` that covers at least one static
+ * text block. Because Anthropic's markers cover the whole preceding prefix, an
+ * earlier unmarked static block followed by a marked block still relocates that
+ * trailing marker onto the rendered slab image.
+ */
 function lastStaticSystemCacheControl(sys: SystemField | undefined): TextBlock['cache_control'] | undefined {
   if (!Array.isArray(sys)) return undefined;
+  let seenStatic = false;
   let cacheControl: TextBlock['cache_control'] | undefined;
   for (const block of sys) {
-    if (!block || block.type !== 'text' || block.cache_control === undefined) continue;
-    const { body } = stripBillingLine(block.text);
-    if (splitStaticDynamic(body).staticText.length > 0) {
+    if (!block || block.type !== 'text') continue;
+    if (!isStandaloneOAuthIdentity(block.text)) {
+      const { body } = stripBillingLine(block.text);
+      const { body: bodyNoEnv } = stripMarkdownEnvSection(body);
+      if (splitStaticDynamic(bodyNoEnv).staticText.length > 0) {
+        seenStatic = true;
+      }
+    }
+    if (block.cache_control !== undefined && seenStatic) {
       cacheControl = block.cache_control;
     }
   }
@@ -2541,18 +2581,17 @@ export async function transformRequest(
   //    - staticText: everything else (cacheable, goes into the image).
   const systemStaticCacheControl = lastStaticSystemCacheControl(req.system);
   const { text: rawSysText, kept: rawSysRemainder } = extractSystemText(req.system);
-  // The identity block does not always carry cache_control — the CLI entrypoint
-  // marks only the big instruction block — so extractSystemText holds it in
-  // `kept`, which is re-emitted AFTER the env text. That is too late: the
-  // endpoint classifies on the leading block and answers an opaque
-  // `429 rate_limit_error: "Error"` when it does not lead (#149). Lift it out
-  // here so the assembly below can put it back in front.
+  // Standalone OAuth identity blocks are routed to `kept` by extractSystemText
+  // (they must not be baked into the slab, and `kept` is re-emitted AFTER the
+  // env text). That is too late: the endpoint classifies on the leading block
+  // and answers an opaque `429 rate_limit_error: "Error"` when it does not lead
+  // (#149). Lift it out here so the assembly below can put it back in front.
   const { identity: keptIdentity, kept: sysRemainder } = liftIdentityBlock(rawSysRemainder);
   let { kept: billingLine, body: sysBody } = stripBillingLine(rawSysText);
-  // When another system block carries cache_control, the billing block is
-  // un-marked, so extractSystemText routes it to `kept` and the strip above
-  // never sees it — sysRemainder would re-emit it into req.system, inside the
-  // cached span. Excise it from the remainder blocks too.
+  // Billing-only blocks (and any billing line inside a trailing un-cached
+  // block) are routed to `kept` by extractSystemText so they never join into
+  // the slab text. Excise them from the remainder blocks too so sysRemainder
+  // never re-emits a per-turn billing line into req.system.
   if (Array.isArray(sysRemainder)) {
     for (let i = sysRemainder.length - 1; i >= 0; i--) {
       const blk = sysRemainder[i] as any;

@@ -98,4 +98,37 @@ describe('billing line vs cached prefix', () => {
     expect(flatten(out).some(isBilling)).toBe(false);
     expect(info.billingLine).toBe(BILLING(1)); // still forwarded as a header
   });
+  it('leading billing block before a cached block keeps cached prefix identical across turns and without billing', async () => {
+    const identity = "You are Claude Code, Anthropic's official CLI for Claude.";
+    const mkBody = (billing?: string) =>
+      enc({
+        model: 'claude-3-5-sonnet',
+        system: [
+          ...(billing ? [{ type: 'text', text: billing }] : []),
+          { type: 'text', text: identity },
+          { type: 'text', text: big(80_000), cache_control: { type: 'ephemeral' } },
+        ],
+        messages: convo(15),
+      });
+
+    const t1 = await transformRequest(mkBody(BILLING(1)));
+    const t2 = await transformRequest(mkBody(BILLING(2)));
+    const noBilling = await transformRequest(mkBody());
+
+    expect(flatten(t1.body).some(isBilling)).toBe(false);
+    expect(flatten(t2.body).some(isBilling)).toBe(false);
+    expect(t1.info.billingLine).toBe(BILLING(1));
+    expect(t2.info.billingLine).toBe(BILLING(2));
+
+    const cut = (out: Uint8Array) => {
+      const blocks = flatten(out);
+      const last = blocks.reduce((acc, blk, i) => (blk?.cache_control ? i : acc), -1);
+      return JSON.stringify(blocks.slice(0, last + 1));
+    };
+    expect(cut(t2.body)).toBe(cut(t1.body));
+    expect(cut(t1.body)).toBe(cut(noBilling.body));
+    expect(t2.info.cachePrefixSha8).toBe(t1.info.cachePrefixSha8);
+    expect(t1.info.cachePrefixSha8).toBe(noBilling.info.cachePrefixSha8);
+    expect(dec(t1.body).system[0]).toEqual({ type: 'text', text: identity });
+  });
 });

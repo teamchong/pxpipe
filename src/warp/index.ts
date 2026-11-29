@@ -23,6 +23,7 @@ import { CertificateAuthority } from './ca.js';
 import { createWarpHandlers } from './connect.js';
 import { isRunnable } from './resolve.js';
 import { parseRoute, routeDestination, type Route } from './route.js';
+import { keepInheritedStdoutBlocking } from './stdout.js';
 
 export interface WarpRuntimeOptions {
   /** Port the pxpipe proxy is already serving on: where matches are sent. */
@@ -66,6 +67,7 @@ export function createWarpRuntime(options: WarpRuntimeOptions): WarpRuntime {
     ...defaultRoutes(port),
   ];
   const ca = CertificateAuthority.loadOrCreate(join(homedir(), '.pxpipe'));
+  const stdoutIsTerminal = keepInheritedStdoutBlocking();
 
   const handlers = createWarpHandlers({
     routes,
@@ -76,7 +78,7 @@ export function createWarpRuntime(options: WarpRuntimeOptions): WarpRuntime {
     // silent when a human is looking at the agent. events.jsonl records the
     // request either way.
     onDivert: (host, path, target) => {
-      if (!process.stdout.isTTY) console.error(`[pxpipe] warp: ${host}${path} → ${target}`);
+      if (!stdoutIsTerminal) console.error(`[pxpipe] warp: ${host}${path} → ${target}`);
     },
   });
 

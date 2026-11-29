@@ -6,6 +6,11 @@ behavioral changes, patch = fixes).
 
 ## Unreleased
 
+## 0.17.1 — 2026-11-29
+
+### Fixed
+- **`pxpipe warp` turns off Claude Code Message Threads** (#394): Claude Code 2.1.281+ keeps first-party conversations in a server-side thread and sends only a `thread: {type: "continue"}` delta, so the proxy never saw the history and could not collapse it. `warp` hides the custom `ANTHROPIC_BASE_URL` that would have disabled threads client-side, so it now sets `CLAUDE_CODE_TETHER_LIVE=0` in the child unless the user already set it. The dashboard warns when thread continues still appear in recent requests. The variable is undocumented and may stop working.
+
 ## 0.17.0 — 2026-11-29
 
 ### Added

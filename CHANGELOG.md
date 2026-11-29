@@ -6,6 +6,25 @@ behavioral changes, patch = fixes).
 
 ## Unreleased
 
+## 0.17.0 — 2026-11-29
+
+### Added
+- **Automatic outbound gzip compression with fallback and capability cache** (#379): non-loopback JSON POST bodies of at least 16 KiB are automatically gzip-compressed when smaller, retrying once uncompressed on `415` (or `400`/`422` before gzip support is observed) and caching capability per origin+path. Loopback hosts and Cloudflare Workers skip outbound gzip; events record `outbound_gzip`, `outbound_raw_bytes`, and `outbound_wire_bytes`.
+- **Model quality v2 evaluation receipts** (#361, #362, #363, #368, #370): added 237-call `profile-quality-v2` receipts for `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-neon` (registered in `GEMINI_MEASURED_PROFILES`), `gpt-6.2-astra`, and `gpt-6.2-sol`, and moved `claude-fable-5-1` and `claude-fable-5-2` to Tier 1 on their shipped spaced profile.
+
+### Changed
+- **Lossless indexed PNG encoding and faster rendering** (#378): uses `filter=None` and lossless 1/2/4-bit indexed `PLTE` PNG encoding for <=16-color pages, with native `toBase64` caching and bounded concurrency (4) for multi-page rendering.
+- **Deferred Gemini `:countTokens` baseline probe** (#388): defers a single uncompressed `:countTokens` probe until upstream response headers return OK (skipping `/v1internal:*` and Cloudflare AI Gateway) and caches static-slab and tool-result fact sheets via `factSheetTextCached`.
+- **Loopback proxy body cap and streaming** (#371): raises the Node loopback body cap to 64 MiB and streams oversized bodies through.
+- **Dependencies** (#367, #353): bumped `gpt-tokenizer` from `4.0.0` to `4.1.2` and `pnpm/action-setup` from `6.1.0` to `6.1.1`.
+
+### Fixed
+- **Google Gemini prefix-caching epochs and live tail** (#374, #391, #375, #380, #377): seals completed history chunks append-only with a minimum 8-unit epoch size (`MIN_SEALED_EPOCH_UNITS`) so `witnessSpans` stay deterministic across cold/warm cache boundaries; keeps file-read tool results verbatim in the live tail; populates `systemSha8` and `firstUserSha8` for session grouping; skips blocking `:countTokens` probes on Cloud Code PA `/v1internal` routes.
+- **Anthropic compaction boundary and `count_tokens` probes** (#390, #382, #369): preserves leading `tool_result` blocks and the compaction boundary when placing static slabs after server-side compaction; drops `anthropic-beta` values rejected by `/v1/messages/count_tokens` and records `baseline_probe_error`; excludes server-side `thread_continue` turns from measured savings (`partial: true`, `thread_continue: true`).
+- **Cross-provider credential isolation and gateway routing** (#383, #389): strips Anthropic-shaped credentials (`sk-ant-*` in `Authorization` or `x-api-key`) on Google routes while preserving Google OAuth bearers and API keys; routes provider-prefixed `/openai/*` requests through `PXPIPE_GATEWAY_BASE_URL` when configured alongside separate Anthropic and OpenAI upstreams.
+- **Pin command handling on OpenAI and Gemini wires** (#337, #387): strips pin commands from bare-string `input` on `/v1/responses` (not only array inputs) and avoids emitting empty text parts after stripping on OpenAI and Gemini wires.
+- **Stats, schema stripping, `warp` stdout blocking, and `export` flags** (#376, #359, #392, #358): counts Google/OpenAI `cached_tokens` in session `cacheReadTokens` without double-counting input; preserves `dependentSchemas`/`dependentRequired`/`dependencies` maps keyed by annotation names during schema stripping; keeps the child process's inherited stdout blocking mode in `pxpipe warp` (preventing `EAGAIN` on piped stdout); rejects flag-shaped values for `--out` and `--model` in `pxpipe export`.
+
 ## 0.16.0 — 2026-11-11
 
 ### Added

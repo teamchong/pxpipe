@@ -680,7 +680,15 @@ export function renderRecentFragment(p: RecentPayload): string {
             );
           })
           .join('');
+  // Thread continues carry only a delta: the history lives upstream as text,
+  // out of pxpipe's reach, and the rows are excluded from savings.
+  const threaded = rows.filter((e) => e.thread_continue).length;
+  const threadWarning =
+    threaded > 0
+      ? `<div class="models-warning">⚠ ${threaded} of the last ${rows.length} requests were Claude Code <strong>Message Thread</strong> continues: only the new delta reached pxpipe, so history could not be imaged and these rows are left out of savings. Restart the session with <code>pxpipe warp -- claude</code> (this version turns threads off), or set <code>CLAUDE_CODE_TETHER_LIVE=0</code>.</div>`
+      : '';
   return (
+    threadWarning +
     `<table class="rtable"><thead><tr>` +
     `<th>#</th>` +
     `<th>Result</th>` +

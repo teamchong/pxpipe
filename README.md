@@ -79,6 +79,14 @@ Zero base-URL overrides (`ANTHROPIC_BASE_URL` / `GEMINI_API_BASE` stay unset),
 so `agy` OAuth, Claude Code `/remote-control`, claude.ai connectors, and
 first-party gates keep working. Full instructions in the dashboard.
 
+Claude Code >= 2.1.281 keeps first-party conversations in a server-side Message
+Thread and sends only the new delta each turn, so pxpipe never sees the history
+and cannot image it. `warp` sets `CLAUDE_CODE_TETHER_LIVE=0` in the child to get
+full request bodies back. Set the variable yourself before launching to
+override it (`CLAUDE_CODE_TETHER_LIVE=1` keeps threads on). It is an
+undocumented Claude Code variable and may change; the dashboard warns when
+thread continues show up anyway.
+
 Built-in default routes divert:
 
 - `api.anthropic.com/v1/messages*` (Claude Code)

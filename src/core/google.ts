@@ -651,6 +651,8 @@ interface SealedEpochMemo {
   readonly nextChainKey: string;
 }
 
+/** Fewest history units one sealed epoch covers, which bounds how often seals happen. */
+const MIN_SEALED_EPOCH_UNITS = 8;
 const SEALED_EPOCH_DOMAIN = 'pxpipe/google-sealed-epoch/v1\n';
 const MAX_SEALED_EPOCH_CACHE = 2048;
 const sealedEpochEncoder = new TextEncoder();
@@ -761,9 +763,11 @@ async function planGoogleHistory(
     return { raw, rendered, pages };
   };
 
-  // Seal complete 1-page epochs from the front so every sealed PNG (and its paired
+  // Seal complete full-page epochs from the front so every sealed PNG (and its paired
   // prefix) stays byte-identical across subsequent turns, preserving both render_cache
-  // and Gemini's implicit prefix cache without 40px overflow slivers.
+  // and Gemini's implicit prefix cache without 40px overflow slivers. Each seal changes
+  // the history block and costs that turn its implicit cache hit, so bulky turns share
+  // a multi-page epoch instead of sealing one by one.
   const perSegmentFactSheet = profile.history.factSheetScope === 'per-segment';
   const admitted: GoogleHistoryUnit[] = [];
   const chunks: GoogleHistoryChunk[] = [];
@@ -827,51 +831,42 @@ async function planGoogleHistory(
       }
     }
 
-    const firstEnd = spans[spanIdx]!.end;
-    const first = measureSpanSlice(spanIdx, spanIdx + 1);
-    if (first.pages > 1) {
-      // Single minimal closed span exceeds 1 page by itself; admit whole if budget allows.
-      if (first.pages > remaining) break;
-      const chunkImages = await renderTextToPngs(
-        first.rendered,
-        profile.stripCols,
-        profile.style,
-        profile.maxHeightPx,
-      );
-      if (chunkImages.length === 0 || chunkImages.length > remaining) break;
-      const witnessHash = await googleEpochDigest(buildSealedWitnessPayload(spanTexts, spanIdx, 1, 1));
-      const nextChainKey = await googleEpochDigest(`${SEALED_EPOCH_DOMAIN}chain:${chainKey}:${witnessHash}`);
-      putSealedEpochMemo(lookupKey, {
-        spanCount: 1,
-        witnessSpans: 1,
-        pageCount: chunkImages.length,
-        witnessHash,
-        nextChainKey,
-      });
-      await admitChunk(chunkStart, firstEnd, chunkImages, first.raw);
-      spanIdx++;
-      chainKey = nextChainKey;
-      continue;
+    // Smallest epoch that may seal: enough spans to cover MIN_SEALED_EPOCH_UNITS.
+    let minEnd = spanIdx + 1;
+    while (minEnd <= spans.length && spans[minEnd - 1]!.end - chunkStart < MIN_SEALED_EPOCH_UNITS) {
+      minEnd++;
     }
+    // spans.length + 1 marks "not enough turns yet": the remainder stays unsealed.
+    let lo = spans.length;
+    let hi = spans.length;
+    let targetPages = 1;
+    if (minEnd <= spans.length) {
+      let minPages = measureSpanSlice(spanIdx, minEnd).pages;
+      // Bulky turns can overflow the image budget before reaching the unit floor;
+      // seal fewer of them rather than abandoning the collapse.
+      while (minPages > remaining && minEnd > spanIdx + 1) {
+        minEnd--;
+        minPages = measureSpanSlice(spanIdx, minEnd).pages;
+      }
+      if (minPages > remaining) break;
+      targetPages = Math.max(1, minPages);
 
-    // Exponentially bracket the first span index that spills onto a 2nd page.
-    let lo = spanIdx + 1;
-    let hi = spanIdx + 1;
-    let step = 1;
-    while (hi < spans.length) {
-      const probe = Math.min(spans.length, spanIdx + step);
-      if (probe > lo) {
-        const probePages = measureSpanSlice(spanIdx, probe).pages;
-        if (probePages <= 1) {
+      // Exponentially bracket the first span index that spills past targetPages.
+      lo = minEnd;
+      hi = minEnd;
+      let step = 1;
+      while (hi < spans.length) {
+        const probe = Math.min(spans.length, minEnd + step);
+        if (measureSpanSlice(spanIdx, probe).pages <= targetPages) {
           lo = probe;
           hi = probe;
         } else {
           hi = probe;
           break;
         }
+        if (probe === spans.length) break;
+        step *= 2;
       }
-      if (probe === spans.length) break;
-      step *= 2;
     }
 
     if (lo === spans.length) {
@@ -912,13 +907,13 @@ async function planGoogleHistory(
       break;
     }
 
-    // Binary-search (lo, hi) for the exact maximal closed span that seals 1 full page.
+    // Binary-search (lo, hi) for the exact maximal closed span that fills targetPages.
     let left = lo;
     let right = hi;
     while (right - left > 1) {
       const mid = (left + right) >> 1;
       const midPages = measureSpanSlice(spanIdx, mid).pages;
-      if (midPages <= 1) left = mid;
+      if (midPages <= targetPages) left = mid;
       else right = mid;
     }
     const spanCount = left - spanIdx;

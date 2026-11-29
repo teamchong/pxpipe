@@ -1327,8 +1327,9 @@ describe('proxy usage extraction', () => {
 
     let captured: ProxyEvent | undefined;
     const proxy = createProxy({
-      upstream: 'http://gateway.test',
+      upstream: 'http://harness.test/anthropic',
       openAIUpstream: 'https://api.openai.test',
+      gatewayBaseUrl: 'http://gateway.test',
       transform: { charsPerToken: 1, minCompressChars: 1 },
       onRequest: (e) => {
         captured = e;
@@ -1370,6 +1371,67 @@ describe('proxy usage extraction', () => {
     expect(captured?.info?.baselineImagedTokens ?? 0).toBeGreaterThan(0);
     expect(captured?.info?.baselineProbeStatus).toBeUndefined();
     expect(captured?.info?.firstUserSha8).toMatch(/^[0-9a-f]{8}$/);
+  });
+
+  it('routes /openai/* through gatewayBaseUrl while keeping /v1/responses and /anthropic/* on their upstreams', async () => {
+    const upstreamRequests: Request[] = [];
+    const restore = mockUpstream(async (req) => {
+      if (!req.url.endsWith('/count_tokens')) upstreamRequests.push(req.clone());
+      return new Response(JSON.stringify({ id: 'ok', input_tokens: 1, usage: { input_tokens: 1, output_tokens: 1 } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    try {
+      const proxy = createProxy({
+        upstream: 'http://harness.test/anthropic',
+        openAIUpstream: 'https://api.openai.test',
+        gatewayBaseUrl: '  http://gateway.test/  ',
+        apiKey: 'sk-ant-host',
+        openAIApiKey: 'sk-openai-host',
+        transform: { compress: false },
+      });
+
+      await proxy(
+        new Request('http://localhost/openai/responses', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'cf-access-token': 'gw-jwt' },
+          body: JSON.stringify({ model: 'gpt-5.6-sol', input: [{ role: 'user', content: 'hi' }] }),
+        }),
+      );
+      await proxy(
+        new Request('http://localhost/v1/responses', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'gpt-5.6-sol', input: [{ role: 'user', content: 'hi' }] }),
+        }),
+      );
+      await proxy(
+        new Request('http://localhost/anthropic/v1/messages', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            model: 'claude-opus-5-5',
+            max_tokens: 16,
+            messages: [{ role: 'user', content: 'hi' }],
+          }),
+        }),
+      );
+    } finally {
+      restore();
+    }
+
+    expect(upstreamRequests.map((r) => r.url)).toEqual([
+      'http://gateway.test/openai/responses',
+      'https://api.openai.test/v1/responses',
+      'http://harness.test/anthropic/v1/messages',
+    ]);
+    expect(upstreamRequests[0]!.headers.get('cf-access-token')).toBe('gw-jwt');
+    expect(upstreamRequests[0]!.headers.get('x-api-key')).toBeNull();
+    expect(upstreamRequests[0]!.headers.get('authorization')).toBeNull();
+    expect(upstreamRequests[1]!.headers.get('authorization')).toBe('Bearer sk-openai-host');
+    expect(upstreamRequests[2]!.headers.get('x-api-key')).toBe('sk-ant-host');
   });
 
   it('extracts usage tokens from an SSE stream (message_start event)', async () => {

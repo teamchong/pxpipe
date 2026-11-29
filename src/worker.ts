@@ -174,7 +174,7 @@ export default {
     const config: ProxyConfig = {
       upstream: env.ANTHROPIC_UPSTREAM ?? sharedUpstream ?? 'https://api.anthropic.com',
       apiKey: env.ANTHROPIC_API_KEY,
-      openAIUpstream: env.OPENAI_UPSTREAM ?? sharedUpstream ?? 'https://api.openai.com',
+      openAIUpstream: env.OPENAI_UPSTREAM ?? sharedUpstream,
       openAIApiKey: env.OPENAI_API_KEY,
       cloudflareUpstream,
       cloudflareApiKey: cfToken,

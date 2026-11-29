@@ -87,9 +87,20 @@ override it (`CLAUDE_CODE_TETHER_LIVE=1` keeps threads on). It is an
 undocumented Claude Code variable and may change; the dashboard warns when
 thread continues show up anyway.
 
+Codex CLI defaults to WebSocket delta mode (`previous_response_id`) and
+compresses ChatGPT-auth HTTP request bodies with `Content-Encoding: zstd`.
+`pxpipe warp -- codex` (and direct-proxy Codex) answers matched WebSocket
+upgrades with `HTTP 426 Upgrade Required` so Codex immediately switches to
+full-context HTTP SSE for the rest of the session, routes
+`chatgpt.com/backend-api/codex/*` to `chatgpt.com` automatically, and
+decompresses inbound `zstd`/`gzip`/`deflate` bodies (Node >= 22.15 for `zstd`).
+If a client still sends `previous_response_id` over HTTP or an unsupported
+`Content-Encoding`, the dashboard warns.
+
 Built-in default routes divert:
 
 - `api.anthropic.com/v1/messages*` (Claude Code)
+- `api.openai.com/v1/responses` and `chatgpt.com/backend-api/codex/responses` (Codex CLI / OpenAI Responses)
 - `daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent*` and `:generateContent*` (`agy` / Antigravity CLI)
 - `generativelanguage.googleapis.com/v1beta/models/*:streamGenerateContent*` and `:generateContent*` (Gemini CLI / Google AI Studio)
 

@@ -44,6 +44,21 @@ export function isThreadContinuation(bytes: BytesLike): boolean {
   }
 }
 
+/** True when an OpenAI Responses request continues a prior server-held response
+ *  via `previous_response_id`. Like Claude Message Threads, only the new delta
+ *  arrives while upstream bills the prior server-held state, so pxpipe cannot
+ *  image the history and must not treat the delta as a full-context turn. */
+export function isResponsesContinuation(bytes: BytesLike): boolean {
+  try {
+    const obj = JSON.parse(new TextDecoder().decode(toUint8Array(bytes))) as {
+      previous_response_id?: unknown;
+    };
+    return typeof obj?.previous_response_id === 'string' && obj.previous_response_id.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
 export function buildCountTokensBodies(bytes: BytesLike): CountTokensBodies {
   const b = toUint8Array(bytes);
   return {

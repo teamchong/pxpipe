@@ -21,8 +21,8 @@ import {
   request as httpsRequest,
 } from 'node:https';
 import { connect as netConnect, type Socket } from 'node:net';
+import type { Duplex } from 'node:stream';
 import { connect as tlsConnect, type TLSSocket } from 'node:tls';
-
 import type { CertificateAuthority } from './ca.js';
 import { hostCouldMatch, matchRoute, rewriteUrl, type Route } from './route.js';
 
@@ -54,6 +54,31 @@ export interface WarpHandlers {
   handleConnect: (req: IncomingMessage, socket: Socket, head: Buffer) => void;
   /** Call from the request handler for absolute-form request targets. */
   handleAbsoluteForm: (req: IncomingMessage, res: ServerResponse) => void;
+  /** Attach as the forward proxy server's 'upgrade' listener. */
+  handleProxyUpgrade: (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
+}
+const UPGRADE_REQUIRED_BODY =
+  'WebSocket transport is not supported on diverted pxpipe routes; use HTTP SSE.\n';
+const UPGRADE_REQUIRED_RESPONSE =
+  `HTTP/1.1 426 Upgrade Required\r\n` +
+  `Connection: close\r\n` +
+  `Upgrade: HTTP/1.1\r\n` +
+  `Content-Type: text/plain; charset=utf-8\r\n` +
+  `Content-Length: ${Buffer.byteLength(UPGRADE_REQUIRED_BODY)}\r\n` +
+  `\r\n` +
+  UPGRADE_REQUIRED_BODY;
+
+/**
+ * Answer a WebSocket upgrade on a diverted inference route with HTTP 426 so
+ * clients like Codex CLI immediately fall back to stateless HTTP SSE instead
+ * of streaming incremental deltas that pxpipe cannot image.
+ */
+export function writeUpgradeRequired(socket: Duplex): void {
+  if (!socket.destroyed && socket.writable) {
+    socket.end(UPGRADE_REQUIRED_RESPONSE);
+  } else {
+    socket.destroy();
+  }
 }
 
 /**
@@ -93,9 +118,9 @@ function forwardHeaders(headers: IncomingHttpHeaders): Record<string, string | s
   return out;
 }
 
-function pipeSockets(a: Socket, b: Socket): void {
-  a.setNoDelay?.(true);
-  b.setNoDelay?.(true);
+function pipeSockets(a: Duplex, b: Duplex): void {
+  if ('setNoDelay' in a && typeof a.setNoDelay === 'function') a.setNoDelay(true);
+  if ('setNoDelay' in b && typeof b.setNoDelay === 'function') b.setNoDelay(true);
   a.pipe(b);
   b.pipe(a);
   const destroy = () => {
@@ -210,15 +235,27 @@ export function createWarpHandlers(options: WarpHandlerOptions): WarpHandlers {
   };
 
   /**
-   * Upgrades always go to the real host, never to a route. Route targets speak
-   * HTTP, and the control plane behind /remote-control pairing is exactly the
-   * traffic that has to stay first-party, so this splices raw TLS instead of
-   * re-originating through an HTTP client (which would drop the Upgrade and can
-   * never produce a 101).
+   * Matched inference routes speak HTTP SSE through pxpipe, so WebSocket
+   * upgrades on those paths get HTTP 426 (triggering Codex CLI's clean
+   * fallback to stateless HTTP without burning retries). Unmatched upgrades --
+   * such as Claude Code /remote-control pairing -- splice raw TLS directly to
+   * the real host so first-party control planes stay intact.
    */
-  const handleUpgrade = (req: IncomingMessage, clientSocket: Socket, head: Buffer): void => {
+  const handleUpgrade = (req: IncomingMessage, clientSocket: Duplex, head: Buffer): void => {
     const servername = (req.socket as TLSSocket).servername || '';
     const { host, port } = splitHostPort(req.headers.host || servername, '443');
+    const hostPort = authority(host, port);
+    const requestUri = req.url ?? '/';
+    const path = requestUri.split('?')[0] ?? '/';
+    const route = matchRoute(routes, hostPort, path);
+    if (route) {
+      if (!announced.has(route.pattern)) {
+        announced.add(route.pattern);
+        onDivert?.(hostPort, path, new URL(rewriteUrl(route, requestUri)).origin);
+      }
+      writeUpgradeRequired(clientSocket);
+      return;
+    }
     const upstream = tlsConnect({ host, port: Number(port), servername: host }, () => {
       const lines = [`${req.method} ${req.url} HTTP/${req.httpVersion}`];
       for (const [key, value] of Object.entries(req.headers)) {
@@ -311,5 +348,68 @@ export function createWarpHandlers(options: WarpHandlerOptions): WarpHandlers {
     forward(req, res, hostPort, target.pathname + target.search, target.origin);
   };
 
-  return { handleConnect, handleAbsoluteForm };
+  /**
+   * Same policy as handleUpgrade for plain-HTTP forward-proxy upgrades (e.g.
+   * an agent warped against a local HTTP gateway with --route).
+   */
+  const handleProxyUpgrade = (req: IncomingMessage, clientSocket: Duplex, head: Buffer): void => {
+    if (!isLoopbackAddress(req.socket.remoteAddress)) {
+      clientSocket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+      return;
+    }
+    let host: string;
+    let port: string;
+    let requestUri: string;
+    const rawUrl = req.url ?? '';
+    if (/^(?:https?|wss?):\/\//i.test(rawUrl)) {
+      let parsed: URL;
+      try {
+        parsed = new URL(rawUrl);
+      } catch {
+        clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+        return;
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'ws:') {
+        clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+        return;
+      }
+      host = parsed.hostname;
+      port = parsed.port || '80';
+      requestUri = parsed.pathname + parsed.search;
+    } else if (rawUrl.startsWith('/') && req.headers.host) {
+      ({ host, port } = splitHostPort(req.headers.host, '80'));
+      requestUri = rawUrl;
+    } else {
+      clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+      return;
+    }
+
+    const hostPort = authority(host, port);
+    const path = requestUri.split('?')[0] ?? '/';
+    const route = matchRoute(routes, hostPort, path);
+    if (route) {
+      if (!announced.has(route.pattern)) {
+        announced.add(route.pattern);
+        onDivert?.(hostPort, path, new URL(rewriteUrl(route, requestUri)).origin);
+      }
+      writeUpgradeRequired(clientSocket);
+      return;
+    }
+
+    const upstream = netConnect({ host, port: Number(port) }, () => {
+      const lines = [`${req.method} ${requestUri} HTTP/${req.httpVersion}`];
+      for (const [key, value] of Object.entries(req.headers)) {
+        for (const v of Array.isArray(value) ? value : [value]) {
+          if (v !== undefined) lines.push(`${key}: ${v}`);
+        }
+      }
+      upstream.write(`${lines.join('\r\n')}\r\n\r\n`);
+      if (head?.length) upstream.write(head);
+      pipeSockets(clientSocket, upstream);
+    });
+    upstream.on('error', () => clientSocket.destroy());
+    clientSocket.on('error', () => upstream.destroy());
+  };
+
+  return { handleConnect, handleAbsoluteForm, handleProxyUpgrade };
 }

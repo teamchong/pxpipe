@@ -190,8 +190,9 @@ export interface TrackEvent {
   baseline_probe_status?: 'ok' | 'partial' | 'failed';
   /** Why the baseline probe failed (HTTP status + error type, no raw body). Present only on failure. */
   baseline_probe_error?: string;
-  /** Server-side thread continuation: the body (and so baseline_tokens) is the delta only,
-   *  while provider usage includes the server-held thread. Probe status is 'partial'. */
+  /** Server-side delta continuation (Claude Message Thread `thread.type === "continue"`
+   *  or OpenAI Responses `previous_response_id`): only the new delta reached pxpipe,
+   *  while upstream bills the server-held history. */
   thread_continue?: boolean;
 
   // Errors:

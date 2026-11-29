@@ -149,8 +149,12 @@ export interface RecentRow {
    *  ring (the id stays on the row but no longer fetches). */
   img_id?: number;
   img_ids?: number[];
-  /** Server-side thread continuation: the body was a delta, so nothing in
-   *  the server-held history could be imaged. Drives the dashboard warning. */
+  /** Why compression was skipped, when present (e.g. `previous_response_id`,
+   *  `unsupported_encoding`, `unsupported_model`). */
+  reason?: string;
+  /** Server-side delta continuation (Claude Message Thread or OpenAI Responses
+   *  `previous_response_id`): only a delta arrived, so history could not be
+   *  imaged. Drives the dashboard warning. */
   thread_continue?: boolean;
 }
 
@@ -1011,6 +1015,7 @@ export class DashboardState {
         creditSaving ? round1(baselineInputEff - actualInputEff) : undefined,
       img_id: imgId,
       img_ids: imgIds,
+      reason: info?.reason,
       thread_continue: info?.threadContinue ? true : undefined,
     };
     this.recent.push(row);
@@ -1242,6 +1247,7 @@ export class DashboardState {
           creditSaving ? round1(baselineInputEff - actualInputEff) : undefined,
         img_id: imgId,
         img_ids: imgId !== undefined ? [imgId] : undefined,
+        reason: t.reason,
         thread_continue: t.thread_continue ? true : undefined,
       };
       this.recent.push(row);

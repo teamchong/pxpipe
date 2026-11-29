@@ -31,7 +31,7 @@ export interface ProxyConfig {
   /** 'cloudflare-ai-gateway': routes both families through gatewayBaseUrl;
    *  OpenAI paths drop the `/v1` prefix to match gateway shape. */
   provider?: 'cloudflare-ai-gateway';
-  /** Gateway base URL (account/gateway-scoped). Required when provider is set. */
+  /** Gateway base for `/openai/*`; required in `cloudflare-ai-gateway` mode. */
   gatewayBaseUrl?: string;
   /** Extra headers injected on every upstream request (e.g. gateway auth). */
   gatewayHeaders?: Record<string, string>;
@@ -1669,9 +1669,11 @@ export function createProxy(config: ProxyConfig = {}) {
   // Same trim policy as resolveUpstreams: keep provider-prefixed passthroughs
   // (e.g. /openai/*, /google-ai-studio/*) safe from env whitespace — see the
   // JSDoc on resolveUpstreams for the full rationale.
-  const passthroughUpstream = config.provider === 'cloudflare-ai-gateway'
-    ? (config.gatewayBaseUrl ?? '').trim().replace(/\/+$/, '')
-    : upstream;
+  const gatewayBase = stripTrailingSlashes((config.gatewayBaseUrl ?? '').trim());
+  const passthroughUpstream = config.provider === 'cloudflare-ai-gateway' ? gatewayBase : upstream;
+  // A gateway Responses client keeps its provider-prefixed path and auth.
+  // Canonical /v1/responses clients may still use a separate OpenAI upstream.
+  const openAIPassthroughUpstream = gatewayBase || passthroughUpstream;
   const gatewayHeaders = config.gatewayHeaders ?? {};
   const applyGatewayHeaders = (h: Headers): Headers => {
     for (const [k, v] of Object.entries(gatewayHeaders)) h.set(k, v);
@@ -1853,9 +1855,9 @@ let responseContentType: string | undefined;
     const googleUpstream = resolveGoogleUpstream(req, url.pathname, passthroughUpstream, config);
     const upstreamBase = isGoogleRoute
       ? googleUpstream
-      : providerPrefixed
-        ? passthroughUpstream
-        : isOpenAIPath ? openAIUpstream : upstream;
+      : url.pathname.startsWith('/openai/')
+        ? openAIPassthroughUpstream
+        : providerPrefixed ? passthroughUpstream : isOpenAIPath ? openAIUpstream : upstream;
 
     let bodyOut: BodyInit | null = null;
     let info: TransformInfo | undefined;

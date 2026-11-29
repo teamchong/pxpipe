@@ -1669,7 +1669,7 @@ export function createProxy(config: ProxyConfig = {}) {
   // Same trim policy as resolveUpstreams: keep provider-prefixed passthroughs
   // (e.g. /openai/*, /google-ai-studio/*) safe from env whitespace — see the
   // JSDoc on resolveUpstreams for the full rationale.
-  const gatewayBase = (config.gatewayBaseUrl ?? '').trim().replace(/\/+$/, '');
+  const gatewayBase = stripTrailingSlashes((config.gatewayBaseUrl ?? '').trim());
   const passthroughUpstream = config.provider === 'cloudflare-ai-gateway' ? gatewayBase : upstream;
   // A gateway Responses client keeps its provider-prefixed path and auth.
   // Canonical /v1/responses clients may still use a separate OpenAI upstream.

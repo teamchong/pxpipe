@@ -1,9 +1,12 @@
 import { describe, it, expect } from 'vitest';
 import {
-  extractFactSheetTokens,
+  clearFactSheetCache,
   extractFactSheetEntries,
   extractFactSheetEntriesAllPages,
+  extractFactSheetTokens,
+  factSheetCacheStats,
   factSheetText,
+  factSheetTextCached,
 } from '../src/core/factsheet.js';
 
 describe('factsheet extraction', () => {
@@ -198,4 +201,42 @@ describe('ticket-style codes and occurrence counts', () => {
     }
   });
 
+});
+describe('factSheetTextCached', () => {
+  it('matches synchronous factSheetText across formats and never caches coveredText decisions', async () => {
+    clearFactSheetCache();
+    const shortText = 'Edited src/core/google.ts at commit d42712d1 on port 47821 DEPLOY-77 DEPLOY-77';
+    expect(await factSheetTextCached(shortText, 'full')).toBe(factSheetText(shortText, 'full'));
+    expect(await factSheetTextCached(shortText, 'compact')).toBe(factSheetText(shortText, 'compact'));
+    expect(factSheetCacheStats().hits).toBeGreaterThanOrEqual(1);
+
+    // Same cached entries must re-evaluate coveredText fresh on every call
+    const coveredSet = new Set(['d42712d1']);
+    expect(await factSheetTextCached(shortText, 'compact', coveredSet)).toBe(
+      factSheetText(shortText, 'compact', coveredSet),
+    );
+    expect(await factSheetTextCached(shortText, 'compact')).toContain('d42712d1');
+  });
+
+  it('reuses 28,080-char page-chunk entries when a >MAX_SCAN transcript grows by one page', async () => {
+    clearFactSheetCache();
+    const makePage = (idx: number) =>
+      (`src/pkg-${idx}/mod.ts TICK-${100 + idx} ` + 'prose word '.repeat(2600)).slice(0, 28_080);
+    const tenPages = Array.from({ length: 10 }, (_, i) => makePage(i)).join('');
+    expect(tenPages.length).toBe(280_800); // > MAX_SCAN (262,144)
+
+    const sheet10 = await factSheetTextCached(tenPages, 'compact');
+    expect(sheet10).toBe(factSheetText(tenPages, 'compact'));
+    const after10 = factSheetCacheStats();
+    // 1 whole-text miss + 10 page-chunk misses = 11 misses
+    expect(after10.misses).toBe(11);
+
+    const elevenPages = tenPages + makePage(10);
+    const sheet11 = await factSheetTextCached(elevenPages, 'compact');
+    expect(sheet11).toBe(factSheetText(elevenPages, 'compact'));
+    const after11 = factSheetCacheStats();
+    // All 10 prior 28k chunks hit cache; only whole-text key + chunk 11 miss (+2 misses, +10 hits)
+    expect(after11.hits).toBe(after10.hits + 10);
+    expect(after11.misses).toBe(after10.misses + 2);
+  });
 });

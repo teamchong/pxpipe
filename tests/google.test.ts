@@ -4,12 +4,14 @@
 
 import { describe, expect, it } from 'vitest';
 import {
+  clearGoogleSealedEpochCache,
   transformGoogleGenerateContent,
   parseGoogleModelFromPath,
   normalizeGoogleTurnRoles,
 } from '../src/core/google.js';
+import { clearFactSheetCache } from '../src/core/factsheet.js';
 import { geminiVisionTokens } from '../src/core/gemini-model-profiles.js';
-
+import { clearRenderCache, renderCacheStats } from '../src/core/render.js';
 describe('parseGoogleModelFromPath', () => {
   it('extracts model name from Google AI Studio URL path', () => {
     expect(parseGoogleModelFromPath('/google-ai-studio/v1beta/models/gemini-3.6-flash:generateContent')).toBe('gemini-3.6-flash');
@@ -550,9 +552,13 @@ describe('transformGoogleGenerateContent', () => {
 
     expect(result.info.compressed).toBe(true);
     expect(result.info.historyReason).toBe('collapsed');
-    // All 296 turns before keepTail=4 collapse (used to stall at 191 turns / 32 images).
-    expect(result.info.collapsedTurns).toBe(296);
-    expect(result.info.collapsedImages ?? 0).toBeLessThanOrEqual(16);
+    // 5 sealed full-height pages (260 turns; used to stall at 191 turns / 32 images),
+    // while the trailing <1-page partial bucket (36 turns) stays native for prefix-cache stability.
+    expect(result.info.collapsedTurns).toBe(260);
+    expect(result.info.collapsedImages).toBe(5);
+    expect((result.info.collapsedDims ?? []).every((d) => d.height === 728)).toBe(true);
+    expect(result.info.imagePixels ?? 0).toBeGreaterThan(0);
+    expect(result.info.historyImageSha).toMatch(/^[0-9a-f]{8}$/);
     expect((result.info.imageSources ?? []).join('\n')).not.toContain('internal reasoning trace 0');
   });
 
@@ -765,6 +771,196 @@ describe('transformGoogleGenerateContent', () => {
     expect(serialized).toContain('First task: inspect old module.');
     expect(serialized).toContain('The live current request is in the user message(s) that follow');
     expect(serialized).toContain('Second task: now explain the new module.');
+  });
+
+  it('keeps contents[0] byte-identical between chunk seals, append-only across seals, and hits render_cache', async () => {
+    clearRenderCache();
+    clearFactSheetCache();
+    clearGoogleSealedEpochCache();
+    const buildSession = (pairs: number) => {
+      const contents: Array<Record<string, unknown>> = [
+        { role: 'user', parts: [{ text: 'LIVE TASK: maintain byte-stable prefix across turns.' }] },
+      ];
+      for (let i = 0; i < pairs; i++) {
+        contents.push({
+          role: 'model',
+          parts: [{ functionCall: { name: 'bash', args: { command: `echo run-${i}` } } }],
+        });
+        contents.push({
+          role: 'user',
+          parts: [{ functionResponse: { name: 'bash', response: { output: `run-output-${i} token_${i} `.repeat(95) } } }],
+        });
+      }
+      return {
+        systemInstruction: { parts: [{ text: 'You are a coding agent. '.repeat(250) }] },
+        contents,
+      };
+    };
+
+    // 18 pairs (~38k chars) seals Page 0 while leaving an unsealed trailing remainder.
+    const r1 = await transformGoogleGenerateContent(
+      new TextEncoder().encode(JSON.stringify(buildSession(18))),
+      'gemini-4-neon-high',
+      { compress: true, compressToolResults: false },
+    );
+    const statsAfterR1 = renderCacheStats();
+    // 19 pairs adds 1 tool round without crossing Page 1's seal threshold.
+    const r2 = await transformGoogleGenerateContent(
+      new TextEncoder().encode(JSON.stringify(buildSession(19))),
+      'gemini-4-neon-high',
+      { compress: true, compressToolResults: false },
+    );
+    const statsAfterR2 = renderCacheStats();
+    // 32 pairs seals Page 1 after Page 0.
+    const r3 = await transformGoogleGenerateContent(
+      new TextEncoder().encode(JSON.stringify(buildSession(32))),
+      'gemini-4-neon-high',
+      { compress: true, compressToolResults: false },
+    );
+    const statsAfterR3 = renderCacheStats();
+
+    expect(r1.info.historyReason).toBe('collapsed');
+    expect(r2.info.historyReason).toBe('collapsed');
+    expect(r3.info.historyReason).toBe('collapsed');
+    // Between seals: exact same sealed boundary, SHA, byte-identical prefix, and zero render_cache misses.
+    expect(r2.info.collapsedTurns).toBe(r1.info.collapsedTurns);
+    expect(r2.info.historyImageSha).toBe(r1.info.historyImageSha);
+    expect(r1.info.imagePixels ?? 0).toBeGreaterThan(0);
+    expect(statsAfterR2.misses).toBe(statsAfterR1.misses);
+    expect(statsAfterR2.hits).toBeGreaterThan(statsAfterR1.hits);
+    const out1 = JSON.parse(new TextDecoder().decode(r1.body));
+    const out2 = JSON.parse(new TextDecoder().decode(r2.body));
+    const out3 = JSON.parse(new TextDecoder().decode(r3.body));
+    expect(out2.contents[0]).toEqual(out1.contents[0]);
+    expect(out2.contents.slice(0, out1.contents.length)).toEqual(out1.contents);
+
+    // Across a page seal: Page 1 appends after Page 0 without mutating any earlier PNGs.
+    expect(r3.info.collapsedTurns).toBeGreaterThan(r1.info.collapsedTurns!);
+    expect(r3.info.collapsedImages).toBeGreaterThan(r1.info.collapsedImages!);
+    const imgs1 = (out1.contents[0].parts as Array<{ inlineData?: { data: string } }>)
+      .filter((p) => p.inlineData)
+      .map((p) => p.inlineData!.data);
+    const imgs3 = (out3.contents[0].parts as Array<{ inlineData?: { data: string } }>)
+      .filter((p) => p.inlineData)
+      .map((p) => p.inlineData!.data);
+    expect(imgs3.length).toBeGreaterThan(imgs1.length);
+    expect(imgs3.slice(0, imgs1.length)).toEqual(imgs1);
+    expect(statsAfterR3.misses).toBe(statsAfterR2.misses + (imgs3.length - imgs1.length));
+    expect(statsAfterR3.hits).toBeGreaterThan(statsAfterR2.hits);
+  });
+
+  it('invalidates memoized sealed epochs when an earlier turn mutates mid-history', async () => {
+    clearRenderCache();
+    clearFactSheetCache();
+    clearGoogleSealedEpochCache();
+    const sys = { parts: [{ text: 'You are a coding agent. '.repeat(250) }] };
+    const makeTurns = (mutatedMarker: string) => {
+      const turns: Array<Record<string, unknown>> = [
+        { role: 'user', parts: [{ text: 'LIVE TASK: verify epoch witness invalidation.' }] },
+      ];
+      for (let i = 0; i < 120; i++) {
+        const marker = i === 42 ? mutatedMarker : `orig-${i}`;
+        turns.push({
+          role: 'model',
+          parts: [{ functionCall: { name: 'bash', args: { command: `run-${marker}` } }, thoughtSignature: `cs-${i}` }],
+        });
+        turns.push({
+          role: 'user',
+          parts: [{ functionResponse: { name: 'bash', response: { output: `${marker} `.repeat(60) } } }],
+        });
+      }
+      return turns;
+    };
+
+    const origBytes = new TextEncoder().encode(
+      JSON.stringify({ systemInstruction: sys, contents: makeTurns('ALPHA_9001') }),
+    );
+    await transformGoogleGenerateContent(origBytes, 'gemini-4-argon', { compress: true });
+
+    // Mutate round 42 inside an already-sealed page while keeping sealedEpochCache warm.
+    const mutatedBytes = new TextEncoder().encode(
+      JSON.stringify({ systemInstruction: sys, contents: makeTurns('OMEGA_7777') }),
+    );
+    const warmMutated = await transformGoogleGenerateContent(mutatedBytes, 'gemini-4-argon', { compress: true });
+
+    // Cold reference run with all caches wiped must produce byte-identical output.
+    clearRenderCache();
+    clearFactSheetCache();
+    clearGoogleSealedEpochCache();
+    const coldMutated = await transformGoogleGenerateContent(mutatedBytes, 'gemini-4-argon', { compress: true });
+    expect(new TextDecoder().decode(warmMutated.body)).toBe(new TextDecoder().decode(coldMutated.body));
+    expect(new TextDecoder().decode(warmMutated.body)).toContain('OMEGA_7777');
+    expect(new TextDecoder().decode(warmMutated.body)).not.toContain('ALPHA_9001');
+  });
+
+  it('populates stable systemSha8 and firstUserSha8 across turns for session grouping', async () => {
+    const sys = { parts: [{ text: 'You are a coding agent. '.repeat(250) }] };
+    const turn1 = await transformGoogleGenerateContent(
+      new TextEncoder().encode(JSON.stringify({
+        systemInstruction: sys,
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: '<system-reminder>t=1</system-reminder>\nInspect the proxy cache.' }],
+          },
+        ],
+      })),
+      'gemini-4-neon-high',
+      { compress: true },
+    );
+    const turn2 = await transformGoogleGenerateContent(
+      new TextEncoder().encode(JSON.stringify({
+        systemInstruction: sys,
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: '<system-reminder>t=2</system-reminder>\nInspect the proxy cache.' }],
+          },
+          { role: 'model', parts: [{ text: 'Checked src/core/proxy.ts.' }] },
+          { role: 'user', parts: [{ text: 'Now check src/core/google.ts.' }] },
+        ],
+      })),
+      'gemini-4-neon-high',
+      { compress: true },
+    );
+
+    expect(turn1.info.systemSha8).toMatch(/^[0-9a-f]{8}$/);
+    expect(turn1.info.firstUserSha8).toMatch(/^[0-9a-f]{8}$/);
+    expect(turn2.info.systemSha8).toBe(turn1.info.systemSha8);
+    expect(turn2.info.firstUserSha8).toBe(turn1.info.firstUserSha8);
+  });
+  it('keeps file-read tool results as verbatim text in the live tail while still compressing other tools', async () => {
+    const fileBody = Array.from(
+      { length: 250 },
+      (_, i) => `const line_${i} = 'exact_whitespace_${i}'; // col=${i}`,
+    ).join('\n');
+    const makeReq = (toolName: string) => ({
+      systemInstruction: { parts: [{ text: 'You are a coding agent. '.repeat(250) }] },
+      contents: [
+        { role: 'user', parts: [{ text: 'Edit this file.' }] },
+        { role: 'model', parts: [{ functionCall: { name: toolName, args: { path: 'src/app.ts' } } }] },
+        { role: 'user', parts: [{ functionResponse: { name: toolName, response: { content: fileBody } } }] },
+      ],
+    });
+    for (const toolName of ['read_file', 'read', 'view_file', 'file_read', 'get_file_contents', 'default_api:read_file']) {
+      const res = await transformGoogleGenerateContent(
+        new TextEncoder().encode(JSON.stringify(makeReq(toolName))),
+        'gemini-4-neon-high',
+        { compress: true, collapseHistory: false },
+      );
+      expect(res.info.toolResultImgs ?? 0).toBe(0);
+      const out = JSON.parse(new TextDecoder().decode(res.body));
+      const resp = out.contents[2].parts[0].functionResponse;
+      expect(resp.response.content).toBe(fileBody);
+      expect(resp.parts).toBeUndefined();
+    }
+    // Non-read bulky tools (grep, bash) still compress into PNGs
+    const grepRes = await transformGoogleGenerateContent(
+      new TextEncoder().encode(JSON.stringify(makeReq('grep'))),
+      'gemini-4-neon-high',
+      { compress: true, collapseHistory: false },
+    );
+    expect(grepRes.info.toolResultImgs ?? 0).toBeGreaterThan(0);
   });
 
   describe('normalizeGoogleTurnRoles', () => {

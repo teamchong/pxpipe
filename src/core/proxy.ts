@@ -10,6 +10,7 @@ import { isAnthropicMessagesPath, isPxpipeSupportedGptModel, isPxpipeSupportedMo
 import {
   buildBaselineCountTokensBody,
   buildCacheablePrefixCountTokensBody,
+  isThreadContinuation,
 } from './measurement.js';
 import type { Usage } from './types.js';
 import {
@@ -838,41 +839,6 @@ function normalizeUsage(raw: unknown): Usage | undefined {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function revertedGoogleInfo(
-  info: TransformInfo,
-  reason: string,
-  baselineProbeStatus: 'ok' | 'failed',
-): TransformInfo {
-  return {
-    ...info,
-    compressed: false,
-    reason,
-    compressedChars: 0,
-    imageCount: 0,
-    imageBytes: 0,
-    imagePixels: undefined,
-    imageTokens: undefined,
-    baselineImagedTokens: undefined,
-    nativeInjectedTokens: undefined,
-    firstImagePng: undefined,
-    firstImageWidth: undefined,
-    firstImageHeight: undefined,
-    imagePngs: undefined,
-    imageDims: undefined,
-    imageSourceText: undefined,
-    imageSourceTexts: undefined,
-    toolResultImgs: undefined,
-    collapsedTurns: undefined,
-    collapsedChars: undefined,
-    collapsedImages: undefined,
-    historyTextChars: undefined,
-    historyReason: undefined,
-    bucketChars: undefined,
-    gateEval: undefined,
-    baselineProbeStatus,
-  };
-}
-
 function measureOpenAIChoices(obj: Record<string, unknown>, m: OutputMeasurement): void {
   const choices = obj.choices;
   if (!Array.isArray(choices)) return;
@@ -1373,22 +1339,109 @@ function isCanonicalOpenAIPath(pathname: string, headers: Headers, hasOpenAIKey:
  *  on the PRE-COMPRESSION body to get the ground-truth baseline. Actual
  *  post-compression tokens already come back free in the /v1/messages usage
  *  block (input_tokens + cache_create + cache_read), so no second probe. */
+/** anthropic-beta values count_tokens has rejected in this process. The client
+ *  (e.g. Claude Code) may send betas that /v1/messages accepts but
+ *  /v1/messages/count_tokens does not; we learn them from the 400 and drop them. */
+const MAX_COUNT_TOKENS_REJECTED_BETAS = 64;
+const countTokensRejectedBetas = new Set<string>();
+
+const REJECTED_BETA_RE = /Unexpected value\(s\) (.+?) for the `anthropic-beta` header/;
+const SAFE_ERROR_TOKEN_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+
+/** Extract the beta names a count_tokens 400 complained about (backtick-quoted). */
+export function parseRejectedBetas(errorBody: string): string[] {
+  let msg = errorBody;
+  try {
+    const j = JSON.parse(errorBody) as { error?: { message?: unknown } };
+    if (typeof j?.error?.message === 'string') msg = j.error.message;
+  } catch { /* not JSON — scan raw text */ }
+  const m = REJECTED_BETA_RE.exec(msg);
+  if (!m) return [];
+  return [...(m[1] ?? '').matchAll(/`([^`]+)`/g)]
+    .map((x) => (x[1] ?? '').trim())
+    .filter((b) => b.length > 0 && b.length <= 128);
+}
+
+/** Remember a rejected beta with a hard cap so a long-running proxy cannot grow unboundedly. */
+export function rememberRejectedBeta(beta: string): boolean {
+  if (countTokensRejectedBetas.has(beta)) return false;
+  if (countTokensRejectedBetas.size >= MAX_COUNT_TOKENS_REJECTED_BETAS) {
+    const oldest = countTokensRejectedBetas.values().next().value;
+    if (oldest !== undefined) countTokensRejectedBetas.delete(oldest);
+  }
+  countTokensRejectedBetas.add(beta);
+  return true;
+}
+
+/** Format a count_tokens HTTP failure as status + safe error.type only (never raw upstream text). */
+export function formatCountTokensHttpError(status: number, errorBody: string): string {
+  try {
+    const j = JSON.parse(errorBody) as { error?: { type?: unknown } };
+    if (typeof j?.error?.type === 'string' && SAFE_ERROR_TOKEN_RE.test(j.error.type)) {
+      return `http_${status}:${j.error.type}`;
+    }
+  } catch { /* non-JSON body — keep status only */ }
+  return `http_${status}`;
+}
+
+function dropRejectedBetas(headers: Headers): void {
+  const raw = headers.get('anthropic-beta');
+  if (!raw || countTokensRejectedBetas.size === 0) return;
+  const kept = raw.split(',').map((b) => b.trim()).filter((b) => b && !countTokensRejectedBetas.has(b));
+  if (kept.length) headers.set('anthropic-beta', kept.join(','));
+  else headers.delete('anthropic-beta');
+}
+
+/** Test hook. */
+export function resetCountTokensRejectedBetasForTests(): void {
+  countTokensRejectedBetas.clear();
+}
+
 async function countTokensUpstream(
   countTokensUrl: string,
   body: Uint8Array,
   headers: Headers,
+  onError?: (reason: string) => void,
+  retried = false,
 ): Promise<number | null> {
   try {
+    headers = new Headers(headers);
+    dropRejectedBetas(headers);
     const res = await fetch(countTokensUrl, {
       method: 'POST',
       headers,
       body: body as unknown as BodyInit,
       signal: AbortSignal.timeout(COUNT_TOKENS_TIMEOUT_MS),
     });
-    if (!res.ok) return null;
+    if (res.status === 400 && !retried) {
+      const text = await res.text().catch(() => '');
+      const rejected = parseRejectedBetas(text);
+      let learned = false;
+      for (const b of rejected) {
+        if (rememberRejectedBeta(b)) learned = true;
+      }
+      if (learned) {
+        return countTokensUpstream(countTokensUrl, body, headers, onError, true);
+      }
+      onError?.(formatCountTokensHttpError(400, text));
+      return null;
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      onError?.(formatCountTokensHttpError(res.status, text));
+      return null;
+    }
     const json = (await res.json()) as { input_tokens?: unknown };
-    return typeof json.input_tokens === 'number' ? json.input_tokens : null;
-  } catch {
+    if (typeof json.input_tokens === 'number') return json.input_tokens;
+    onError?.('no_input_tokens_in_response');
+    return null;
+  } catch (e) {
+    const errName = (e as Error)?.name;
+    onError?.(
+      typeof errName === 'string' && SAFE_ERROR_TOKEN_RE.test(errName)
+        ? `fetch_error:${errName}`
+        : 'fetch_error',
+    );
     return null;
   }
 }
@@ -1624,6 +1677,8 @@ let responseContentType: string | undefined;
     let reqBodySha256: string | undefined;
     // Set once the transform returns; read by fire() at event time.
     let transformMs: number | undefined;
+    // Why the baseline count_tokens probe failed (status + upstream error), if it did.
+    let baselineProbeError: string | undefined;
 
     const fire = (
       status: number,
@@ -1673,11 +1728,16 @@ let responseContentType: string | undefined;
           }
           if (baselineResolved === null) {
             info.baselineProbeStatus = 'failed';
+            if (baselineProbeError) info.baselineProbeError = baselineProbeError;
           } else if (cacheableExpected && cacheableResolved === null) {
             info.baselineProbeStatus = 'partial'; // dashboard excludes row; must not treat as cacheable=0
+          } else if (threadContinue) {
+            // Delta-only baseline vs full-thread usage: rollups must exclude the row.
+            info.baselineProbeStatus = 'partial';
           } else {
             info.baselineProbeStatus = 'ok';
           }
+          if (threadContinue) info.threadContinue = true;
         }
         // The Messages compatibility response exposes Anthropic's disjoint
         // usage buckets to the client. Dashboard accounting still needs the
@@ -1771,6 +1831,9 @@ let responseContentType: string | undefined;
     let baselinePromise: Promise<number | null> | undefined;
     let baselineCacheablePromise: Promise<number | null> | undefined;
     let baselineStatusApplies = false;
+    let deferredGoogleBaseline: { url: string; body: Uint8Array; headers: Headers; model: string } | undefined;
+    // bills the server-held thread too, so the pair is not a counterfactual.
+    let threadContinue = false;
     let responsesStreaming = false;
 
     if (bypass && isOpenAIResponsesWire
@@ -1915,7 +1978,19 @@ let responseContentType: string | undefined;
               ? await transformOpenAIChatCompletions(bodyIn, effectiveOpts)
               : await transformOpenAIResponses(bodyIn, effectiveOpts);
         transformMs = Date.now() - tTransform;
-        if (isGoogle && r.info.compressed) {
+        // Defer Gemini :countTokens until after upstream response headers arrive (zero TTFT
+        // overhead) and skip it altogether on Cloud Code PA (/v1internal:*) and Cloudflare AI
+        // Gateway, neither of which routes Developer API :countTokens. Local profitability from
+        // transformGoogleGenerateContent already gates compression, and actual post-compression
+        // prompt tokens come back in usageMetadata.promptTokenCount so we only need one
+        // uncompressed baseline probe.
+        const isCloudCodePa = url.pathname.startsWith('/v1internal:');
+        if (
+          isGoogle
+          && r.info.compressed
+          && !isCloudCodePa
+          && config.provider !== 'cloudflare-ai-gateway'
+        ) {
           const countHeaders = applyGatewayHeaders(filterHeaders(req.headers, STRIP_REQ_HEADERS));
           countHeaders.set('content-type', 'application/json');
           const countUrl = new URL(
@@ -1926,29 +2001,12 @@ let responseContentType: string | undefined;
           );
           for (const [key, value] of url.searchParams) countUrl.searchParams.append(key, value);
           countUrl.searchParams.delete('alt');
-          const [baseline, transformed] = await Promise.all([
-            countGoogleTokensUpstream(countUrl.toString(), bodyIn, countHeaders, model!),
-            countGoogleTokensUpstream(countUrl.toString(), r.body, countHeaders, model!),
-          ]);
-          if (baseline !== null && transformed !== null) {
-            if (transformed >= baseline) {
-              r = {
-                body: bodyIn,
-                info: revertedGoogleInfo(
-                  r.info,
-                  `not_profitable (${transformed} >= ${baseline} tokens)`,
-                  'ok',
-                ),
-              };
-            } else {
-              r.info.baselineTokens = baseline;
-              r.info.baselineProbeStatus = 'ok';
-            }
-          } else {
-            // Upstream gateway does not route :countTokens (e.g. Cloudflare AI Gateway).
-            // Retain local profitability decision computed by transformGoogleGenerateContent.
-            r.info.baselineProbeStatus = 'failed';
-          }
+          deferredGoogleBaseline = {
+            url: countUrl.toString(),
+            body: bodyIn,
+            headers: countHeaders,
+            model: model!,
+          };
         }
         if (!modelOk) r.info.reason = 'unsupported_model';
         bodyOut = r.body as unknown as BodyInit; // TS narrows Uint8Array away from BodyInit
@@ -1981,6 +2039,7 @@ let responseContentType: string | undefined;
 
         if (isMessages && messagesAnthropic) {
           baselineStatusApplies = true;
+          threadContinue = isThreadContinuation(bodyIn);
           // Probes fire on the ORIGINAL body before the main forward so all three overlap.
           // count_tokens is not billed; ~30-80ms latency is hidden by the main forward.
           const ctBody = buildBaselineCountTokensBody(bodyIn);
@@ -1999,7 +2058,9 @@ let responseContentType: string | undefined;
             const ctUrl = providerPrefixed
               ? joinProviderPath(passthroughUpstream, url.pathname + '/count_tokens')
               : upstream + url.pathname + '/count_tokens';
-            baselinePromise = countTokensUpstream(ctUrl, ctBody, ctHeaders);
+            baselinePromise = countTokensUpstream(ctUrl, ctBody, ctHeaders, (reason) => {
+              baselineProbeError = reason;
+            });
             // Null = no markers → cacheable=0 by definition, no probe needed.
             const ctCacheableBody = buildCacheablePrefixCountTokensBody(bodyIn);
             if (ctCacheableBody) {
@@ -2268,7 +2329,15 @@ let responseContentType: string | undefined;
     const firstByteMs = Date.now() - t0;
     responseContentType = upstreamRes.headers.get('content-type') ?? undefined;
     responseContentEncoding = upstreamRes.headers.get('content-encoding') ?? undefined;
-
+    if (deferredGoogleBaseline && upstreamRes.ok) {
+      baselineStatusApplies = true;
+      baselinePromise = countGoogleTokensUpstream(
+        deferredGoogleBaseline.url,
+        deferredGoogleBaseline.body,
+        deferredGoogleBaseline.headers,
+        deferredGoogleBaseline.model,
+      );
+    }
     // Tee: client gets one side; scanner reads the other for usage/measurement/error body.
 let teed: Response;
     let usagePromise: Promise<Usage | undefined>;

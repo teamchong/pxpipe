@@ -817,7 +817,8 @@ export interface TransformInfo {
   baselineProbeStatus?: 'ok' | 'partial' | 'failed';
   /** When baselineProbeStatus is 'failed': why (e.g. `http_401:authentication_error`, `fetch_error:TimeoutError`). */
   baselineProbeError?: string;
-  /** Request was a server-side thread continuation (`thread.type === "continue"`). */
+  /** Request was a server-side delta continuation (Claude `thread.type === "continue"`
+   *  or OpenAI Responses `previous_response_id`). */
   threadContinue?: boolean;
 }
 

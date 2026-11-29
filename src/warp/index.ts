@@ -46,9 +46,11 @@ export interface WarpRuntime {
  * telemetry, the control plane — is re-originated untouched, which is what
  * keeps the agent's client-side gates satisfied.
  */
-function defaultRoutes(port: number): Route[] {
+export function defaultRoutes(port: number): Route[] {
   return [
     parseRoute(`api.anthropic.com/v1/messages*=http://127.0.0.1:${port}`),
+    parseRoute(`api.openai.com/v1/responses=http://127.0.0.1:${port}`),
+    parseRoute(`chatgpt.com/backend-api/codex/responses=http://127.0.0.1:${port}`),
     parseRoute(`daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent*=http://127.0.0.1:${port}`),
     parseRoute(`daily-cloudcode-pa.googleapis.com/v1internal:generateContent*=http://127.0.0.1:${port}`),
     parseRoute(`generativelanguage.googleapis.com/v1beta/models/*:streamGenerateContent*=http://127.0.0.1:${port}`),
@@ -89,6 +91,7 @@ export function createWarpRuntime(options: WarpRuntimeOptions): WarpRuntime {
   const proxy = createServer(handlers.handleAbsoluteForm);
   proxy.on('connection', (socket) => socket.setNoDelay(true));
   proxy.on('connect', handlers.handleConnect);
+  proxy.on('upgrade', handlers.handleProxyUpgrade);
   /**
    * Does the user's interactive shell consider this word an alias? Both zsh
    * ("cc is an alias for ...") and bash ("cc is aliased to ...") answer through

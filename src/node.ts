@@ -15,9 +15,9 @@ import * as os from 'node:os';
 import { isIP } from 'node:net';
 import { spawnSync } from 'node:child_process';
 import { createProxy, parseGatewayHeaders, resolveUpstreams, type ProxyConfig } from './core/proxy.js';
-import {
-  chatCompletionsUrl,
-} from './core/messages-chat-bridge.js';
+import { decompressNodeRequestBody } from './node-decompress.js';
+import { chatCompletionsUrl } from './core/messages-chat-bridge.js';
+import { writeUpgradeRequired } from './warp/connect.js';
 import {
   parseExportArgv,
   runExportCore,
@@ -52,7 +52,7 @@ interface RuntimeConfig {
    *  only the proxy API because dashboard routes remain loopback-only. */
   host: string;
   upstream: string;
-  openAIUpstream: string;
+  openAIUpstream?: string;
   openAIApiKey?: string;
   googleUpstream?: string;
   /** Independent Cloudflare OpenAI-compatible endpoint. */
@@ -236,7 +236,7 @@ function parseCli(argv: string[]): RuntimeConfig {
     // Loopback by default; opt into all-interfaces exposure explicitly via HOST.
     host: process.env.HOST?.trim() || '127.0.0.1',
     upstream: process.env.ANTHROPIC_UPSTREAM ?? sharedUpstream ?? 'https://api.anthropic.com',
-    openAIUpstream: process.env.OPENAI_UPSTREAM ?? sharedUpstream ?? 'https://api.openai.com',
+    openAIUpstream: process.env.OPENAI_UPSTREAM ?? sharedUpstream,
     openAIApiKey: process.env.OPENAI_API_KEY,
     googleUpstream: process.env.GOOGLE_UPSTREAM,
     cloudflareUpstream,
@@ -1348,7 +1348,7 @@ async function main(): Promise<void> {
     captureErrorReqBody: opts.captureErrorReqBody,
     maxRequestBytes: opts.maxRequestBytes ?? (isLoopbackHost ? DEFAULT_NODE_MAX_REQUEST_BYTES : undefined),
     oversizedBodyPolicy: isLoopbackHost ? 'passthrough' : 'reject',
-    // Per-request transform options:
+    decompressRequestBody: decompressNodeRequestBody,
     //   1. Runtime kill switch — when the dashboard "passthrough" toggle
     //      is off, force compress=false so /v1/messages forwards
     //      untransformed. Lets the operator instantly disable the proxy
@@ -1504,7 +1504,10 @@ async function main(): Promise<void> {
       });
   });
   server.on('connection', (socket) => socket.setNoDelay(true));
-  // IPv6 literals need bracket notation to form a valid URL (http://[::1]:47821).
+  // Reject direct WebSocket upgrades (e.g. Codex CLI pointed straight at
+  // pxpipe via a custom base URL) with HTTP 426 so the client immediately
+  // falls back to full-context HTTP SSE instead of hanging or retrying.
+  server.on('upgrade', (_req, socket) => writeUpgradeRequired(socket));
   const displayHost = opts.host.includes(':') ? `[${opts.host}]` : opts.host;
   const announce = () => {
     const routes = resolveUpstreams(config);

@@ -14,6 +14,7 @@ export {
   buildCacheablePrefixCountTokensBody,
   countCacheControlMarkers,
   isThreadContinuation,
+  isResponsesContinuation,
   type CountTokensBodies,
 } from './measurement.js';
 export {
@@ -35,7 +36,12 @@ export {
   type RecoverableBlock,
 } from './transform.js';
 export { transformOpenAIChatCompletions, transformOpenAIResponses, resolveVisionCost, openAIVisionTokens } from './openai.js';
-export { createProxy, type ProxyConfig, type ProxyEvent } from './proxy.js';
+export {
+  createProxy,
+  type ProxyConfig,
+  type ProxyEvent,
+  type DecompressRequestResult,
+} from './proxy.js';
 export {
   createProviderRouter,
   parseProviderRoute,

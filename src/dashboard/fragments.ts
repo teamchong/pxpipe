@@ -680,15 +680,34 @@ export function renderRecentFragment(p: RecentPayload): string {
             );
           })
           .join('');
-  // Thread continues carry only a delta: the history lives upstream as text,
-  // out of pxpipe's reach, and the rows are excluded from savings.
-  const threaded = rows.filter((e) => e.thread_continue).length;
-  const threadWarning =
-    threaded > 0
-      ? `<div class="models-warning">⚠ ${threaded} of the last ${rows.length} requests were Claude Code <strong>Message Thread</strong> continues: only the new delta reached pxpipe, so history could not be imaged and these rows are left out of savings. Restart the session with <code>pxpipe warp -- claude</code> (this version turns threads off), or set <code>CLAUDE_CODE_TETHER_LIVE=0</code>.</div>`
-      : '';
+  // Server-side delta continues carry only the new turn: history lives
+  // upstream as text, out of pxpipe's reach, and the rows stay out of savings.
+  const isResponsesPath = (p: string): boolean => /(?:^|\/)responses(?:$|\?)/.test(p);
+  const responsesThreaded = rows.filter(
+    (e) => e.thread_continue && (e.reason === 'previous_response_id' || isResponsesPath(e.path)),
+  ).length;
+  const claudeThreaded = rows.filter(
+    (e) => e.thread_continue && !(e.reason === 'previous_response_id' || isResponsesPath(e.path)),
+  ).length;
+  const unsupportedEncoding = rows.filter((e) => e.reason === 'unsupported_encoding').length;
+  const warnings: string[] = [];
+  if (claudeThreaded > 0) {
+    warnings.push(
+      `<div class="models-warning">⚠ ${claudeThreaded} of the last ${rows.length} requests were Claude Code <strong>Message Thread</strong> continues: only the new delta reached pxpipe, so history could not be imaged and these rows are left out of savings. Restart the session with <code>pxpipe warp -- claude</code> (this version turns threads off), or set <code>CLAUDE_CODE_TETHER_LIVE=0</code>.</div>`,
+    );
+  }
+  if (responsesThreaded > 0) {
+    warnings.push(
+      `<div class="models-warning">⚠ ${responsesThreaded} of the last ${rows.length} requests carried OpenAI Responses <code>previous_response_id</code> deltas: only the new delta reached pxpipe, so history could not be imaged and these rows are left out of savings. Launch Codex with <code>pxpipe warp -- codex</code> (pxpipe rejects WebSocket upgrades with HTTP 426 so Codex falls back to full-context HTTP SSE), or disable server-side response chaining in the client.</div>`,
+    );
+  }
+  if (unsupportedEncoding > 0) {
+    warnings.push(
+      `<div class="models-warning">⚠ ${unsupportedEncoding} of the last ${rows.length} requests arrived with a <code>Content-Encoding</code> this runtime cannot decompress (for example <code>zstd</code> from Codex CLI ChatGPT auth on older Node or Workers), so they were forwarded untouched. Upgrade to Node &gt;= 22.15 for native zstd decompression, or set <code>enable_request_compression = false</code> under <code>[features]</code> in <code>~/.codex/config.toml</code>.</div>`,
+    );
+  }
   return (
-    threadWarning +
+    warnings.join('') +
     `<table class="rtable"><thead><tr>` +
     `<th>#</th>` +
     `<th>Result</th>` +
@@ -1296,7 +1315,7 @@ export function renderPage(port: number, hostLabel = ''): string {
   <pre>pxpipe warp -- claude
 pxpipe warp -- codex
 pxpipe warp -- cursor-agent</pre>
-  <p>Aliases work too (<code>pxpipe warp -- pp</code>), and <code>--route PATTERN=http://host:port</code> adds routes beyond <code>api.anthropic.com</code> (a PATTERN that names a port matches only that port, e.g. <code>--route '127.0.0.1:9090/v1/*=http://127.0.0.1:${port}'</code> warps an agent pointed at another local proxy). Without warp, point the agent at <code>ANTHROPIC_BASE_URL=http://127.0.0.1:${port}</code> yourself.</p>
+  <p>Aliases work too (<code>pxpipe warp -- pp</code>), and <code>--route PATTERN=http://host:port</code> adds routes beyond the built-in Anthropic, OpenAI/ChatGPT Codex, and Google defaults (a PATTERN that names a port matches only that port, e.g. <code>--route '127.0.0.1:9090/v1/*=http://127.0.0.1:${port}'</code> warps an agent pointed at another local proxy). Without warp, point the agent at <code>ANTHROPIC_BASE_URL=http://127.0.0.1:${port}</code> yourself.</p>
   <p>Pin instructions from inside the session — they get moved to the end of every request, where the model actually reads them:</p>
   <pre>@pxpipe pin be concise, no walls of text
 @pxpipe unpin 2

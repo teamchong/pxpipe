@@ -1396,6 +1396,41 @@ export function firstMessageHasSystemReminder(messages: Message[] | undefined): 
   return false;
 }
 
+/**
+ * Index of the last message containing an Anthropic server-side `compaction`
+ * block, or -1 if none exists. The API drops all content blocks prior to the
+ * last compaction block, so any imaged slab placed before it is lost and
+ * history collapse must not absorb it.
+ */
+export function lastCompactionMessageIndex(messages: Message[] | undefined): number {
+  const list = messages ?? [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const content = list[i]?.content;
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      if (block && typeof block === 'object' && 'type' in block && block.type === 'compaction') {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+/**
+ * Index of the user message where pxpipe can safely splice the imaged slab:
+ * the first user message after the last server-side `compaction` block (or
+ * the first user message overall when no compaction block is present).
+ * Returns -1 when no such user message exists.
+ */
+export function findSlabUserIndex(messages: Message[] | undefined): number {
+  const list = messages ?? [];
+  const start = lastCompactionMessageIndex(list) + 1;
+  for (let i = start; i < list.length; i++) {
+    if (list[i]?.role === 'user') return i;
+  }
+  return -1;
+}
+
 /** Body of the first `<tag>…</tag>` pair, or undefined when unpaired.
  *  Scanned by index: a lazy `[\s\S]*?` span rescans the tail for every
  *  candidate opening, so many openings and no closer costs quadratic time.
@@ -1466,6 +1501,36 @@ function stripBillingLine(text: string): { kept: string | null; body: string } {
   // slab — the very churn this function exists to prevent.
   const cutStart = m.index + (trail ? lead.length : 0);
   return { kept: m[2]!, body: text.slice(0, cutStart) + text.slice(m.index + m[0].length) };
+}
+/** Strip the per-turn billing line directly from `req.system` without rewriting
+ *  the rest of the system prompt (used when static slab imaging cannot run). */
+function stripBillingLineFromSystem(system: SystemField | undefined): {
+  system: SystemField | undefined;
+  billingLine: string | null;
+} {
+  if (typeof system === 'string') {
+    const r = stripBillingLine(system);
+    if (r.kept === null) return { system, billingLine: null };
+    return { system: r.body.trim() ? r.body : undefined, billingLine: r.kept };
+  }
+  if (!Array.isArray(system)) return { system, billingLine: null };
+  let kept: string | null = null;
+  let changed = false;
+  const next: Array<TextBlock | ImageBlock> = [];
+  for (const blk of system) {
+    if (blk && typeof blk === 'object' && blk.type === 'text' && typeof blk.text === 'string') {
+      const r = stripBillingLine(blk.text);
+      if (r.kept !== null) {
+        kept ??= r.kept;
+        changed = true;
+        if (r.body.trim() !== '') next.push({ ...blk, text: r.body });
+        continue;
+      }
+    }
+    next.push(blk);
+  }
+  if (!changed) return { system, billingLine: null };
+  return { system: next.length > 0 ? next : undefined, billingLine: kept };
 }
 
 /** Extract the `# Environment` markdown section Claude Code injects into its
@@ -2262,7 +2327,18 @@ async function runHistoryCollapseAndFinalize(
     // Rules the model cannot read verbatim are rules it does not follow, so the
     // message carrying them is protected from collapse the same way the
     // non-collapse path already keeps <system-reminder> as text below.
-    const protectedPrefix = firstMessageHasSystemReminder(req.messages) ? 1 : 0;
+    const lastCompactionIdx = lastCompactionMessageIndex(req.messages);
+    const compactionProtectedPrefix =
+      lastCompactionIdx >= 0
+        ? (() => {
+            const postCompactionUserIdx = findSlabUserIndex(req.messages);
+            return postCompactionUserIdx >= 0 ? postCompactionUserIdx + 1 : req.messages.length;
+          })()
+        : 0;
+    const protectedPrefix = Math.max(
+      firstMessageHasSystemReminder(req.messages) ? 1 : 0,
+      compactionProtectedPrefix,
+    );
     const tuning = historyGridTuning(info);
     const { messages: newMessages, info: histInfo } = await collapseHistory(
       req.messages,
@@ -2640,6 +2716,29 @@ export async function transformRequest(
     return { body: pinsRewrote ? finalized.body : body, info };
   }
 
+  // Static slab images live inside a user message after the last compaction
+  // block (Anthropic drops blocks before compaction and rejects images in
+  // req.system). Without a valid target user message, leave req.system as text.
+  const slabUserIdx = findSlabUserIndex(req.messages);
+  if (slabUserIdx < 0) {
+    info.reason = 'no_user_message';
+    let billingStripped = false;
+    if (billingLine) {
+      const stripped = stripBillingLineFromSystem(req.system);
+      if (stripped.billingLine !== null) {
+        req.system = stripped.system;
+        info.billingLine = stripped.billingLine;
+        billingStripped = true;
+      }
+    }
+    const finalized = await runHistoryCollapseAndFinalize(req, info, o, opts, droppedCodepoints, pins);
+    if (finalized.changed) {
+      info.compressed = true;
+      return { body: finalized.body, info };
+    }
+    return { body: pinsRewrote || billingStripped ? finalized.body : body, info };
+  }
+
   // The wire cap guards even the slab. Imaging it is our biggest single win, but
   // a request whose client images already fill the provider's cap has no image
   // left to spend: emitting one anyway turns a large-but-valid request into a
@@ -2821,29 +2920,34 @@ export async function transformRequest(
     // original tools untouched).
     req.system = sysTail.length > 0 ? sysTail : undefined;
 
-    const firstUserIdx = (req.messages ?? []).findIndex((m) => m.role === 'user');
-    if (firstUserIdx >= 0) {
-      const m = req.messages![firstUserIdx]!;
-      const existing = Array.isArray(m.content)
-        ? m.content
-        : [{ type: 'text' as const, text: m.content }];
-
-      // <system-reminder> blocks stay text, always. They are the wrapper Claude
-      // Code puts around every injected instruction block (CLAUDE.md included),
-      // they churn turn-to-turn as the client re-injects and relocates them, and
-      // imaging one drags its cache_control onto a block that will not recur
-      // byte-identically next turn. Rendering them lost more to cache misses
-      // than it saved in tokens, so the path is gone rather than flag-gated.
-
-      const slabFactSheet = await factSheetTextCached(combinedRaw);
-      m.content = [
-        ...imageBlocks,
-        ...(slabFactSheet ? [{ type: 'text' as const, text: slabFactSheet }] : []),
-        { type: 'text' as const, text: '[End of rendered context.]' },
-        ...existing,
-      ];
+    const m = req.messages![slabUserIdx]!;
+    const existing = Array.isArray(m.content)
+      ? m.content
+      : [{ type: 'text' as const, text: m.content }];
+    // Keep leading tool_result blocks ahead of the slab: Anthropic requires
+    // every tool_use in the preceding assistant message (e.g. a post-compaction
+    // turn starting with [compaction, tool_use]) to be immediately followed by
+    // its matching tool_result blocks before any other content blocks.
+    let leadEnd = 0;
+    while (leadEnd < existing.length) {
+      const blk = existing[leadEnd];
+      if (!blk || typeof blk !== 'object' || !('type' in blk) || blk.type !== 'tool_result') break;
+      leadEnd++;
     }
-
+    // <system-reminder> blocks stay text, always. They are the wrapper Claude
+    // Code puts around every injected instruction block (CLAUDE.md included),
+    // they churn turn-to-turn as the client re-injects and relocates them, and
+    // imaging one drags its cache_control onto a block that will not recur
+    // byte-identically next turn. Rendering them lost more to cache misses
+    // than it saved in tokens, so the path is gone rather than flag-gated.
+    const slabFactSheet = await factSheetTextCached(combinedRaw);
+    m.content = [
+      ...existing.slice(0, leadEnd),
+      ...imageBlocks,
+      ...(slabFactSheet ? [{ type: 'text' as const, text: slabFactSheet }] : []),
+      { type: 'text' as const, text: '[End of rendered context.]' },
+      ...existing.slice(leadEnd),
+    ];
   }
 
   if (toolsRewritten) req.tools = toolsRewritten;
@@ -2867,15 +2971,13 @@ export async function transformRequest(
         o.priorWarmTokens, o.priorWarmImageTokens, true, historyGeometry.maxChars, historyGeometry,
       );
     };
-    const slabAnchorIdx = (req.messages ?? []).findIndex((m) => m.role === 'user');
     const tuning = historyGridTuning(info);
     const { messages: newMessages, info: histInfo } = await collapseHistory(
       req.messages,
       historyProfitable,
       {
         cols: historyGeometry.cols,
-        protectedPrefix: slabAnchorIdx >= 0 ? slabAnchorIdx + 1 : 0,
-        reflow: o.reflow,
+        protectedPrefix: slabUserIdx + 1,
         style: historyGeometry.style,
         maxHeightPx: historyGeometry.maxHeightPx,
         pageChars: historyGeometry.maxChars,

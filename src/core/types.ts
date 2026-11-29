@@ -36,7 +36,13 @@ export interface ToolResultBlock {
   cache_control?: CacheControl;
 }
 
-export type ContentBlock = TextBlock | ImageBlock | ToolUseBlock | ToolResultBlock;
+export interface CompactionBlock {
+  type: 'compaction';
+  content: string | null;
+  cache_control?: CacheControl;
+}
+
+export type ContentBlock = TextBlock | ImageBlock | ToolUseBlock | ToolResultBlock | CompactionBlock;
 
 export interface CacheControl {
   type: 'ephemeral';

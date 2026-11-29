@@ -204,6 +204,12 @@ export interface TrackEvent {
   req_body_sample_b64?: string;
   /** Node host only: path to gzipped sidecar when inline cap exceeded. Workers drop oversized samples. */
   req_body_sample_path?: string;
+  /** Outbound request gzip state (true = accepted gzipped, false = retried uncompressed after rejection). */
+  outbound_gzip?: boolean;
+  /** Uncompressed outgoing body byte length when outbound gzip was attempted. */
+  outbound_raw_bytes?: number;
+  /** Wire body byte length accepted by upstream when outbound gzip was attempted. */
+  outbound_wire_bytes?: number;
 }
 
 /** Max inline base64 body per JSONL row (32 KiB). Larger goes to sidecar (Node) or is dropped (Workers). */
@@ -235,6 +241,9 @@ export function toTrackEvent(ev: ProxyEvent): TrackEvent {
   if (ev.error) out.error = ev.error;
   if (ev.errorBody) out.error_body = ev.errorBody;
   if (ev.reqBodySha8) out.req_body_sha8 = ev.reqBodySha8;
+  if (ev.outboundGzip !== undefined) out.outbound_gzip = ev.outboundGzip;
+  if (ev.outboundRawBytes !== undefined) out.outbound_raw_bytes = ev.outboundRawBytes;
+  if (ev.outboundWireBytes !== undefined) out.outbound_wire_bytes = ev.outboundWireBytes;
   // Body sample: sidecar path (Node) > inline base64 if it fits > drop (Workers, oversized).
   if (ev.reqBodySamplePath) {
     out.req_body_sample_path = ev.reqBodySamplePath;

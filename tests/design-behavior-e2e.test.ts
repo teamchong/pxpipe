@@ -18,6 +18,7 @@
  *
  * Run just this file:  pnpm vitest run tests/design-behavior-e2e.test.ts
  */
+import { gunzipSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createProxy } from '../src/core/proxy.js';
 
@@ -44,7 +45,10 @@ function fakeUpstream() {
         headers: { 'content-type': 'application/json' },
       });
     }
-    main.push(await req.clone().text());
+    const rawBody = req.headers.get('content-encoding') === 'gzip'
+      ? gunzipSync(Buffer.from(await req.clone().arrayBuffer())).toString('utf8')
+      : await req.clone().text();
+    main.push(rawBody);
     if (path.includes('chat/completions')) {
       return new Response(
         JSON.stringify({

@@ -1,3 +1,4 @@
+import { gunzipSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, it, expect } from 'vitest';
 import { createProxy, type ProxyEvent } from '../src/core/proxy.js';
 
@@ -19,9 +20,18 @@ afterAll(() => {
 function mockUpstream(handler: (req: Request) => Promise<Response> | Response) {
   // Patch globalThis.fetch for the duration of the test.
   const real = globalThis.fetch;
-  globalThis.fetch = ((req: Request | string | URL, init?: RequestInit) => {
-    const r = req instanceof Request ? req : new Request(String(req), init);
-    return Promise.resolve(handler(r));
+  globalThis.fetch = (async (req: Request | string | URL, init?: RequestInit) => {
+    let r = req instanceof Request ? req : new Request(String(req), init);
+    if (r.headers.get('content-encoding') === 'gzip') {
+      const headers = new Headers(r.headers);
+      headers.delete('content-encoding');
+      r = new Request(r.url, {
+        method: r.method,
+        headers,
+        body: gunzipSync(Buffer.from(await r.arrayBuffer())),
+      });
+    }
+    return handler(r);
   }) as typeof fetch;
   return () => {
     globalThis.fetch = real;

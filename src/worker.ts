@@ -180,7 +180,9 @@ export default {
       cloudflareApiKey: cfToken,
       openAIModels: parseModels(env.OPENAI_MODELS),
       cloudflareModels: parseModels(env.CLOUDFLARE_MODELS),
-      // A Worker cannot exit on bad config the way the Node host does, so an
+      // Workers sit on a datacenter backbone with tight CPU budgets, where
+      // gzipping multi-MB PNG payloads burns CPU to save <1ms of egress.
+      gzipUpstream: false,
       // unparseable value is dropped here and the core default applies.
       ...(positiveInt(env.PXPIPE_MAX_REQUEST_BYTES) !== undefined
         ? { maxRequestBytes: positiveInt(env.PXPIPE_MAX_REQUEST_BYTES) }

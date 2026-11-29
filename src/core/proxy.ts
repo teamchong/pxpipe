@@ -103,6 +103,11 @@ export interface ProxyConfig {
    *    when `openAIModels` / `cloudflareModels` bridging is active, because
    *    bridging requires parsing the full JSON body before choosing a provider. */
   oversizedBodyPolicy?: 'reject' | 'passthrough';
+  /** Automatically gzip large (>= 16 KiB) JSON POST bodies to non-loopback
+   *  upstreams, falling back uncompressed and caching per-endpoint support on
+   *  415/400/422. Defaults to true; set false on Cloudflare Workers where
+   *  datacenter egress is fast and per-request CPU is tight. */
+  gzipUpstream?: boolean;
 }
 
 export interface ProxyEvent {
@@ -143,9 +148,14 @@ export interface ProxyEvent {
   /** Ground-truth char counts from the response stream, independent of usage.output_tokens.
    *  Absent when the body couldn't be scanned (5xx, unknown content-type). See OutputMeasurement. */
   measurement?: OutputMeasurement;
-  /** Upstream response media/encoding metadata for scanner diagnostics. */
   responseContentType?: string;
   responseContentEncoding?: string;
+  /** Whether the outgoing upstream request was sent with Content-Encoding: gzip (false after an uncompressed fallback). */
+  outboundGzip?: boolean;
+  /** Uncompressed outgoing body byte length when outbound gzip was attempted. */
+  outboundRawBytes?: number;
+  /** Wire body byte length actually accepted by upstream when outbound gzip was attempted. */
+  outboundWireBytes?: number;
 }
 
 /** Max chars of 4xx error body captured on ProxyEvent — enough for Anthropic's full error JSON. */
@@ -554,6 +564,56 @@ async function gzipBytes(body: Uint8Array): Promise<Uint8Array> {
   );
   const buf = await new Response(stream).arrayBuffer();
   return new Uint8Array(buf);
+}
+
+/** Minimum buffered JSON body size before spending CPU to gzip an outbound POST. */
+export const GZIP_UPSTREAM_MIN_BYTES = 16 * 1024;
+
+const MAX_GZIP_SUPPORT_ENTRIES = 128;
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (host === '::1' || host === '[::1]' || host === '0.0.0.0') return true;
+  if (/^127(?:\.\d{1,3}){3}$/.test(host)) return true;
+  // IPv4-mapped IPv6 loopback (URL normalizes 127.x.x.x to hex 7fxx:xxxx).
+  if (/^\[?::ffff:(?:127(?:\.\d{1,3}){3}|7f[0-9a-f]{2}:[0-9a-f]{1,4})\]?$/.test(host)) return true;
+  return false;
+}
+
+/**
+ * Capability cache key for outbound gzip, or null when the target should never
+ * be gzipped (invalid URL, non-HTTP(S), or loopback where CPU cost beats wire savings).
+ * Keeps distinct provider routes behind shared gateways separate while collapsing
+ * per-model Gemini suffixes so one probe covers every model on that route.
+ */
+export function gzipCapabilityKey(upstreamUrl: string): string | null {
+  try {
+    const url = new URL(upstreamUrl);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    if (isLoopbackHost(url.hostname)) return null;
+    const normalizedPath = url.pathname
+      .replace(/\/models\/[^/]+$/, '/models')
+      .replace(/:[^/]+$/, '');
+    return `${url.origin}${normalizedPath}`;
+  } catch {
+    return null;
+  }
+}
+
+/** True when an outbound request is eligible to try gzip on the wire. */
+export function shouldGzipUpstreamRequest(
+  upstreamUrl: string,
+  method: string,
+  headers: Headers,
+  body: unknown,
+): body is Uint8Array {
+  if (method !== 'POST') return false;
+  if (!(body instanceof Uint8Array) || body.byteLength < GZIP_UPSTREAM_MIN_BYTES) return false;
+  if (headers.has('content-encoding')) return false;
+  const ct = headers.get('content-type')?.toLowerCase() ?? '';
+  if (!ct.includes('json')) return false;
+  return gzipCapabilityKey(upstreamUrl) !== null;
 }
 
 /** SHA-256 hex of a byte buffer. */
@@ -1569,7 +1629,18 @@ function resolveGoogleUpstream(
 export function createProxy(config: ProxyConfig = {}) {
   const modelRoutes = new Map<string, 'openai' | 'cloudflare'>();
   const inFlight = new Map<string, { lease: symbol; startedAt: number }>();
-  // Entries are released by their holder on every exit path, but the key space is
+  // Learned per-endpoint outbound gzip support: 'supported' after a 2xx with
+  // Content-Encoding: gzip, 'unsupported' after a 415/400/422 whose uncompressed
+  // retry yields a different status. Bounded so untrusted paths cannot grow it.
+  const gzipSupport = new Map<string, 'supported' | 'unsupported'>();
+  const rememberGzipSupport = (key: string, state: 'supported' | 'unsupported'): void => {
+    if (!gzipSupport.has(key) && gzipSupport.size >= MAX_GZIP_SUPPORT_ENTRIES) {
+      const oldest = gzipSupport.keys().next().value;
+      if (oldest !== undefined) gzipSupport.delete(oldest);
+    }
+    gzipSupport.set(key, state);
+  };
+  const gzipUpstream = config.gzipUpstream ?? true;
   // unbounded (one per distinct body) and the map outlives every request, so a single
   // missed release would leak for the daemon's lifetime. An entry past the hold window
   // is already ignored by the duplicate check below, so expiring it costs nothing and
@@ -1638,6 +1709,9 @@ export function createProxy(config: ProxyConfig = {}) {
 let responseContentType: string | undefined;
     let responseContentEncoding: string | undefined;
     let reqBodySha256: string | undefined;
+    let outboundGzip: boolean | undefined;
+    let outboundRawBytes: number | undefined;
+    let outboundWireBytes: number | undefined;
     // Set once the transform returns; read by fire() at event time.
     let transformMs: number | undefined;
     // Why the baseline count_tokens probe failed (status + upstream error), if it did.
@@ -1739,6 +1813,9 @@ let responseContentType: string | undefined;
           stopReason,
           responseContentType,
           responseContentEncoding,
+          outboundGzip,
+          outboundRawBytes,
+          outboundWireBytes,
         });
       };
       void finalize();
@@ -2209,33 +2286,35 @@ let responseContentType: string | undefined;
     let timeoutKind: 'headers' | 'idle' | undefined;
     let headersTimer: ReturnType<typeof setTimeout> | undefined;
     // Raced explicitly rather than trusting the fetch implementation to reject on
-    // abort — the headers phase must be bounded even if the signal is ignored.
-    const HEADERS_TIMEOUT = Symbol('headers-timeout');
-    const headersDeadline = new Promise<typeof HEADERS_TIMEOUT>((resolve) => {
-      if (headersTimeoutMs <= 0) return;
-      headersTimer = setTimeout(() => {
-        headersTimer = undefined;
-        timeoutKind = 'headers';
-        upstreamAbort.abort(new Error('pxpipe: upstream headers timeout'));
-        resolve(HEADERS_TIMEOUT);
-      }, headersTimeoutMs);
-    });
     const clearHeadersTimer = (): void => {
       if (headersTimer !== undefined) {
         clearTimeout(headersTimer);
         headersTimer = undefined;
       }
     };
-
-    let upstreamRes: Response;
-    try {
+    const fetchWithHeadersTimeout = async (
+      wireBody: BodyInit | null,
+      headers: Headers,
+    ): Promise<Response> => {
+      // Raced explicitly rather than trusting the fetch implementation to reject on
+      // abort — the headers phase must be bounded even if the signal is ignored.
+      const HEADERS_TIMEOUT = Symbol('headers-timeout');
+      const headersDeadline = new Promise<typeof HEADERS_TIMEOUT>((resolve) => {
+        if (headersTimeoutMs <= 0) return;
+        headersTimer = setTimeout(() => {
+          headersTimer = undefined;
+          timeoutKind = 'headers';
+          upstreamAbort.abort(new Error('pxpipe: upstream headers timeout'));
+          resolve(HEADERS_TIMEOUT);
+        }, headersTimeoutMs);
+      });
       const upstreamFetch = fetch(upstreamUrl, {
         method: req.method,
-        headers: outHeaders,
-        body: bodyOut,
+        headers,
+        body: wireBody,
         signal: upstreamAbort.signal,
         // duplex is required by spec when sending a stream as body
-        ...(bodyOut instanceof ReadableStream ? { duplex: 'half' } : {}),
+        ...(wireBody instanceof ReadableStream ? { duplex: 'half' } : {}),
       } as RequestInit);
       const raced =
         headersTimeoutMs > 0 ? await Promise.race([upstreamFetch, headersDeadline]) : await upstreamFetch;
@@ -2245,7 +2324,60 @@ let responseContentType: string | undefined;
         void upstreamFetch.catch(() => undefined);
         throw new Error('pxpipe: upstream headers timeout');
       }
-      upstreamRes = raced;
+      return raced;
+    };
+
+    const gzipKey = gzipUpstream ? gzipCapabilityKey(upstreamUrl) : null;
+    const knownGzip = gzipKey !== null ? gzipSupport.get(gzipKey) : undefined;
+    let wireBody: BodyInit | null = bodyOut;
+    let wireHeaders = outHeaders;
+    let sentGzip = false;
+      if (
+        gzipKey !== null
+        && knownGzip !== 'unsupported'
+        && shouldGzipUpstreamRequest(upstreamUrl, req.method, outHeaders, bodyOut)
+      ) {
+        try {
+          const gz = await gzipBytes(bodyOut);
+          if (gz.byteLength < bodyOut.byteLength) {
+            wireBody = gz as unknown as BodyInit;
+            wireHeaders = new Headers(outHeaders);
+            wireHeaders.set('content-encoding', 'gzip');
+            sentGzip = true;
+            outboundGzip = true;
+            outboundRawBytes = bodyOut.byteLength;
+            outboundWireBytes = gz.byteLength;
+          }
+        } catch {
+          // Compression failure is never fatal: fall back to the uncompressed body.
+        }
+      }
+      let upstreamRes: Response;
+      try {
+        upstreamRes = await fetchWithHeadersTimeout(wireBody, wireHeaders);
+        if (sentGzip && gzipKey !== null) {
+          if (upstreamRes.status >= 200 && upstreamRes.status < 300) {
+            rememberGzipSupport(gzipKey, 'supported');
+          } else if (
+            upstreamRes.status === 415
+            || ((upstreamRes.status === 400 || upstreamRes.status === 422) && knownGzip !== 'supported')
+          ) {
+            // 415 explicitly rejects Content-Encoding; 400/422 occur when a gateway
+            // passes raw gzip bytes to a JSON parser. None execute inference, so a
+            // single uncompressed retry is billing-safe.
+            const rejectedStatus = upstreamRes.status;
+            void upstreamRes.body?.cancel().catch(() => undefined);
+            const retryRes = await fetchWithHeadersTimeout(bodyOut, outHeaders);
+            outboundGzip = false;
+            if (bodyOut instanceof Uint8Array) outboundWireBytes = bodyOut.byteLength;
+            // Only mark unsupported when removing gzip changed the outcome; a genuine
+            // 400 (bad model, context limit, rejected beta) fails the same way both times.
+            if (retryRes.status !== rejectedStatus) {
+              rememberGzipSupport(gzipKey, 'unsupported');
+            }
+            upstreamRes = retryRes;
+          }
+        }
       // Watch the raw upstream stream, before any bridge re-encodes it.
       upstreamRes = withIdleTimeout(upstreamRes, headersTimeoutMs, idleTimeoutMs, () => {
         timeoutKind = 'idle';

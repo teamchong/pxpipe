@@ -6,6 +6,14 @@ behavioral changes, patch = fixes).
 
 ## Unreleased
 
+## 0.18.0 — 2026-11-29
+
+### Added
+- **Codex CLI warp, WebSocket 426 fallback, and inbound zstd decompression** (#396): adds built-in `pxpipe warp` routing for `chatgpt.com/backend-api/codex/responses` (ChatGPT OAuth) alongside `api.openai.com/v1/responses` (API key), and resolves the upstream host automatically when `OPENAI_UPSTREAM` is unset. Matched warp WebSocket upgrades now return HTTP `426 Upgrade Required` so Codex CLI immediately falls back to full-context HTTP SSE instead of opaque WebSocket deltas, while unmatched upgrades (such as Claude Code `/remote-control`) continue splicing raw TLS directly to the real host. Node proxy paths decompress inbound `Content-Encoding: zstd` (and `gzip`/`deflate`/`br`) request bodies with bounded memory limits (`MAX_CONTENT_ENCODING_LAYERS` and `maxRequestBytes`); OpenAI Responses requests carrying `previous_response_id` or an unsupported encoding are recorded as server-side continuations or skipped cleanly, excluded from savings rollups, and surfaced with a dashboard warning.
+
+### Fixed
+- **Anthropic system `cache_control` prefix boundary** (#397): treats `cache_control` on multi-block Anthropic `system` arrays as a prefix marker rather than a per-block toggle, absorbing intermediate unmarked system blocks at or before the last marked block into the static slab while keeping blocks after the last marker live. Fixes low Opus savings on harnesses like OpenCode v2 that mark only the first and last system blocks while leaving project instructions and model identity unmarked in between. Standalone Claude Code OAuth identity blocks and per-turn billing-header-only blocks stay out of the slab, and `lastStaticSystemCacheControl` tracks earlier unmarked static blocks so a trailing marker on a dynamic-only block still relocates onto the rendered slab image.
+
 ## 0.17.1 — 2026-11-29
 
 ### Fixed

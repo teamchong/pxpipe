@@ -849,6 +849,43 @@ describe('transformGoogleGenerateContent', () => {
     expect(statsAfterR3.hits).toBeGreaterThan(statsAfterR2.hits);
   });
 
+  it('does not reseal history every turn when each tool result fills a page', async () => {
+    clearGoogleSealedEpochCache();
+    const contents: Array<Record<string, unknown>> = [
+      { role: 'user', parts: [{ text: 'LIVE TASK: read large files one at a time.' }] },
+    ];
+    const seals: number[] = [];
+    let previous = 0;
+    let previousImages: string[] = [];
+    for (let i = 0; i < 24; i++) {
+      const output = Array.from({ length: 500 }, (_, j) => `file_${i} line_${j} const value = ${i * j};`).join('\n');
+      contents.push(
+        { role: 'model', parts: [{ functionCall: { name: 'view_file', args: { path: `f${i}.ts` } } }] },
+        { role: 'user', parts: [{ functionResponse: { name: 'view_file', response: { output } } }] },
+      );
+      const result = await transformGoogleGenerateContent(
+        new TextEncoder().encode(JSON.stringify({ contents })),
+        'gemini-4-neon-high',
+        { compress: true, compressToolResults: false },
+      );
+      const collapsed = result.info.collapsedTurns ?? 0;
+      if (collapsed === previous) continue;
+      const parts = JSON.parse(new TextDecoder().decode(result.body)).contents[0].parts as Array<{
+        inlineData?: { data: string };
+      }>;
+      const images = parts.flatMap((p) => (p.inlineData ? [p.inlineData.data] : []));
+      // The first collapse may be provisional; every later seal must only append pages.
+      if (seals.length > 1) expect(images.slice(0, previousImages.length)).toEqual(previousImages);
+      seals.push(collapsed);
+      previous = collapsed;
+      previousImages = images;
+    }
+
+    expect(seals.length).toBeGreaterThanOrEqual(3);
+    // After the provisional first collapse, each seal absorbs at least 8 more units.
+    for (let i = 2; i < seals.length; i++) expect(seals[i]! - seals[i - 1]!).toBeGreaterThanOrEqual(8);
+  });
+
   it('invalidates memoized sealed epochs when an earlier turn mutates mid-history', async () => {
     clearRenderCache();
     clearFactSheetCache();

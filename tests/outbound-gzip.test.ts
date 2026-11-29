@@ -1,13 +1,16 @@
 /**
- * Outbound gzip compression for large JSON POST bodies sent to verified
- * gzip-capable upstreams (Anthropic and Google).
+ * Automatic outbound gzip compression for large JSON POST bodies with
+ * loopback skip, one-shot uncompressed fallback on 415/400/422, and
+ * per-endpoint capability caching.
  */
 import { gunzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   createProxy,
   GZIP_UPSTREAM_MIN_BYTES,
+  gzipCapabilityKey,
   shouldGzipUpstreamRequest,
+  type ProxyEvent,
 } from '../src/core/proxy.js';
 
 const realFetch = globalThis.fetch;
@@ -16,13 +19,51 @@ afterEach(() => {
   globalThis.fetch = realFetch;
 });
 
+describe('gzipCapabilityKey', () => {
+  it('normalizes model paths and keeps distinct gateway routes separate', () => {
+    expect(gzipCapabilityKey('https://api.anthropic.com/v1/messages')).toBe(
+      'https://api.anthropic.com/v1/messages',
+    );
+    expect(
+      gzipCapabilityKey('https://gateway.opencode.cloudflare.dev/openai/responses'),
+    ).toBe('https://gateway.opencode.cloudflare.dev/openai/responses');
+    expect(
+      gzipCapabilityKey(
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse',
+      ),
+    ).toBe('https://generativelanguage.googleapis.com/v1beta/models');
+    expect(
+      gzipCapabilityKey(
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+      ),
+    ).toBe('https://generativelanguage.googleapis.com/v1beta/models');
+  });
+
+  it('returns null for loopback hosts and non-HTTP(S) URLs', () => {
+    for (const url of [
+      'http://127.0.0.1:49449/v1/messages',
+      'http://localhost:8080/v1/responses',
+      'http://api.localhost:8080/v1/messages',
+      'http://[::1]:49449/v1/messages',
+      'http://[::ffff:127.0.0.1]:49449/v1/messages',
+      'http://0.0.0.0:49449/v1/messages',
+      'ws://gateway.example.com/v1/responses',
+      'not-a-url',
+    ]) {
+      expect(gzipCapabilityKey(url)).toBeNull();
+    }
+  });
+});
+
 describe('shouldGzipUpstreamRequest', () => {
   const bigBody = new Uint8Array(GZIP_UPSTREAM_MIN_BYTES + 1024).fill(65);
   const jsonHeaders = new Headers({ 'content-type': 'application/json' });
 
-  it('enables gzip for large JSON POSTs to verified Anthropic and Google hosts', () => {
+  it('enables gzip for large JSON POSTs to any non-loopback HTTP(S) upstream', () => {
     for (const url of [
       'https://api.anthropic.com/v1/messages',
+      'https://api.openai.com/v1/responses',
+      'https://gateway.opencode.cloudflare.dev/anthropic/v1/messages',
       'https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse',
       'https://cloudcode-pa.googleapis.com/v1internal:generateContent',
       'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:streamGenerateContent',
@@ -31,16 +72,25 @@ describe('shouldGzipUpstreamRequest', () => {
     }
   });
 
-  it('skips custom gateways, loopback servers, small bodies, non-JSON, and pre-encoded bodies', () => {
-    expect(shouldGzipUpstreamRequest('https://gateway.example.com/v1/messages', 'POST', jsonHeaders, bigBody)).toBe(false);
+  it('skips loopback servers, non-POST, small bodies, non-JSON, and pre-encoded bodies', () => {
     expect(shouldGzipUpstreamRequest('http://127.0.0.1:9999/v1/messages', 'POST', jsonHeaders, bigBody)).toBe(false);
-    expect(shouldGzipUpstreamRequest('https://api.openai.com/v1/responses', 'POST', jsonHeaders, bigBody)).toBe(false);
+    expect(shouldGzipUpstreamRequest('http://localhost:49449/v1/responses', 'POST', jsonHeaders, bigBody)).toBe(false);
     expect(shouldGzipUpstreamRequest('https://api.anthropic.com/v1/messages', 'GET', jsonHeaders, bigBody)).toBe(false);
     expect(
-      shouldGzipUpstreamRequest('https://api.anthropic.com/v1/messages', 'POST', jsonHeaders, new Uint8Array(GZIP_UPSTREAM_MIN_BYTES - 1)),
+      shouldGzipUpstreamRequest(
+        'https://api.anthropic.com/v1/messages',
+        'POST',
+        jsonHeaders,
+        new Uint8Array(GZIP_UPSTREAM_MIN_BYTES - 1),
+      ),
     ).toBe(false);
     expect(
-      shouldGzipUpstreamRequest('https://api.anthropic.com/v1/messages', 'POST', new Headers({ 'content-type': 'text/plain' }), bigBody),
+      shouldGzipUpstreamRequest(
+        'https://api.anthropic.com/v1/messages',
+        'POST',
+        new Headers({ 'content-type': 'text/plain' }),
+        bigBody,
+      ),
     ).toBe(false);
     expect(
       shouldGzipUpstreamRequest(
@@ -53,9 +103,35 @@ describe('shouldGzipUpstreamRequest', () => {
   });
 });
 
-describe('createProxy outbound gzip', () => {
-  it('gzips large JSON POSTs to api.anthropic.com and preserves exact JSON payload', async () => {
-    let capturedEncoding: string | null = null;
+function makeLargeAnthropicBody(tag = 'ok'): string {
+  const bigText = Array.from(
+    { length: 600 },
+    (_, i) => `rule_${i}: verify module_${i % 7} config_${i % 13} path=/src/pkg_${i % 9}/item_${i}.ts`,
+  ).join('\n');
+  return JSON.stringify({
+    model: 'claude-fable-5',
+    max_tokens: 64,
+    system: bigText,
+    messages: [{ role: 'user', content: `Say ${tag}` }],
+  });
+}
+
+function okAnthropicResponse(): Response {
+  return new Response(
+    JSON.stringify({
+      id: 'msg_1',
+      type: 'message',
+      role: 'assistant',
+      content: [{ type: 'text', text: 'ok' }],
+      usage: { input_tokens: 100, output_tokens: 5 },
+    }),
+    { status: 200, headers: { 'content-type': 'application/json' } },
+  );
+}
+
+describe('createProxy automatic outbound gzip', () => {
+  it('gzips large JSON POSTs to Anthropic and custom gateways and records wire byte telemetry', async () => {
+    const seenEncodings: Array<string | null> = [];
     let capturedBody: Uint8Array | undefined;
     globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input.toString();
@@ -66,52 +142,41 @@ describe('createProxy outbound gzip', () => {
         });
       }
       const headers = new Headers(init?.headers);
-      capturedEncoding = headers.get('content-encoding');
+      seenEncodings.push(headers.get('content-encoding'));
       capturedBody = init?.body instanceof Uint8Array ? new Uint8Array(init.body) : undefined;
-      return new Response(
-        JSON.stringify({
-          id: 'msg_1',
-          type: 'message',
-          role: 'assistant',
-          content: [{ type: 'text', text: 'ok' }],
-          usage: { input_tokens: 100, output_tokens: 5 },
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      );
+      return okAnthropicResponse();
     };
 
+    const events: ProxyEvent[] = [];
     const proxy = createProxy({
-      upstream: 'https://api.anthropic.com',
-      transform: { compress: true },
+      upstream: 'https://gateway.example.com',
+      transform: { compress: false },
+      onRequest: (ev) => {
+        events.push(ev);
+      },
     });
-    const bigText = Array.from(
-      { length: 600 },
-      (_, i) => `rule_${i}: verify module_${(i * 7) % 97} config_${(i * 13) % 89} path=/src/pkg_${i % 41}/item_${i}.ts`,
-    ).join('\n');
-    const reqBody = JSON.stringify({
-      model: 'claude-fable-5',
-      max_tokens: 64,
-      system: bigText,
-      messages: [{ role: 'user', content: 'Say ok' }],
-    });
+
+    const reqBody = makeLargeAnthropicBody();
     const res = await proxy(
       new Request('http://127.0.0.1:47821/v1/messages', {
         method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-api-key': 'sk-test',
-        },
+        headers: { 'content-type': 'application/json', 'x-api-key': 'sk-test' },
         body: reqBody,
       }),
     );
 
     expect(res.status).toBe(200);
-    expect(capturedEncoding).toBe('gzip');
+    await res.text();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(seenEncodings).toEqual(['gzip']);
     expect(capturedBody).toBeInstanceOf(Uint8Array);
     const inflated = gunzipSync(capturedBody!);
     expect(capturedBody!.byteLength).toBeLessThan(inflated.byteLength);
     const decoded = JSON.parse(inflated.toString('utf8')) as { model: string };
     expect(decoded.model).toBe('claude-fable-5');
+    expect(events[0]?.outboundGzip).toBe(true);
+    expect(events[0]?.outboundRawBytes).toBe(inflated.byteLength);
+    expect(events[0]?.outboundWireBytes).toBe(capturedBody!.byteLength);
   });
 
   it('gzips large Cloud Code PA /v1internal:streamGenerateContent payloads', async () => {
@@ -137,8 +202,7 @@ describe('createProxy outbound gzip', () => {
             {
               text: Array.from(
                 { length: 600 },
-                (_, i) =>
-                  `gemini_rule_${i}: check service_${(i * 11) % 83} flag_${(i * 17) % 79} file=/repo/mod_${i % 37}/f_${i}.ts`,
+                (_, i) => `gemini_rule_${i}: check service_${i % 11} flag_${i % 17} file=/repo/mod_${i % 37}/f_${i}.ts`,
               ).join('\n'),
             },
           ],
@@ -146,6 +210,7 @@ describe('createProxy outbound gzip', () => {
         contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
       },
     };
+
     const res = await proxy(
       new Request('http://127.0.0.1:47821/v1internal:streamGenerateContent?alt=sse', {
         method: 'POST',
@@ -169,35 +234,170 @@ describe('createProxy outbound gzip', () => {
     expect(Array.isArray(decoded.request.contents)).toBe(true);
   });
 
-  it('leaves non-verified custom gateway payloads uncompressed', async () => {
-    let capturedEncoding: string | null = null;
-    globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
-      const headers = new Headers(init?.headers);
-      capturedEncoding = headers.get('content-encoding');
-      return new Response(JSON.stringify({ id: 'msg_1', content: [] }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
+  it('falls back uncompressed on 415/400/422 and caches the endpoint as unsupported', async () => {
+    for (const rejectStatus of [415, 400, 422] as const) {
+      const seenEncodings: Array<string | null> = [];
+      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (input.toString().includes('count_tokens')) {
+          return new Response(JSON.stringify({ input_tokens: 100 }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        const headers = new Headers(init?.headers);
+        const enc = headers.get('content-encoding');
+        seenEncodings.push(enc);
+        if (enc === 'gzip') {
+          return new Response(JSON.stringify({ error: 'unsupported encoding' }), {
+            status: rejectStatus,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return okAnthropicResponse();
+      };
+
+      const events: ProxyEvent[] = [];
+      const proxy = createProxy({
+        upstream: `https://no-gzip-${rejectStatus}.example.com`,
+        transform: { compress: false },
+        onRequest: (ev) => {
+          events.push(ev);
+        },
       });
+
+      const body1 = makeLargeAnthropicBody(`t1-${rejectStatus}`);
+      const res1 = await proxy(
+        new Request('http://127.0.0.1:47821/v1/messages', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-api-key': 'sk-test' },
+          body: body1,
+        }),
+      );
+      expect(res1.status).toBe(200);
+      await res1.text();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(seenEncodings).toEqual(['gzip', null]);
+      expect(events[0]?.outboundGzip).toBe(false);
+      expect(events[0]?.outboundWireBytes).toBe(events[0]?.outboundRawBytes);
+
+      // Second turn skips gzip outright with zero extra request.
+      const body2 = makeLargeAnthropicBody(`t2-${rejectStatus}`);
+      const res2 = await proxy(
+        new Request('http://127.0.0.1:47821/v1/messages', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-api-key': 'sk-test' },
+          body: body2,
+        }),
+      );
+      expect(res2.status).toBe(200);
+      await res2.text();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(seenEncodings).toEqual(['gzip', null, null]);
+      expect(events[1]?.outboundGzip).toBeUndefined();
+    }
+  });
+
+  it('does not blacklist an endpoint on a genuine 400 and does not retry 400 once known supported', async () => {
+    const seenEncodings: Array<string | null> = [];
+    let failThisTurn = true;
+    globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().includes('count_tokens')) {
+        return new Response(JSON.stringify({ input_tokens: 100 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      const headers = new Headers(init?.headers);
+      seenEncodings.push(headers.get('content-encoding'));
+      if (failThisTurn) {
+        return new Response(JSON.stringify({ error: { message: 'bad model' } }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return okAnthropicResponse();
     };
 
     const proxy = createProxy({
-      upstream: 'https://mock-gateway.internal',
+      upstream: 'https://good-gateway.example.com',
       transform: { compress: false },
     });
-    const res = await proxy(
+
+    // Turn 1: genuine 400 fails both gzip and uncompressed -> returns 400, does NOT mark unsupported.
+    const r1 = await proxy(
       new Request('http://127.0.0.1:47821/v1/messages', {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-api-key': 'sk-test' },
-        body: JSON.stringify({
-          model: 'claude-fable-5',
-          max_tokens: 64,
-          system: 'x'.repeat(24_000),
-          messages: [{ role: 'user', content: 'hi' }],
-        }),
+        body: makeLargeAnthropicBody('bad1'),
       }),
     );
+    expect(r1.status).toBe(400);
+    expect(seenEncodings).toEqual(['gzip', null]);
 
-    expect(res.status).toBe(200);
-    expect(capturedEncoding).toBeNull();
+    // Turn 2: succeeds gzipped -> marks endpoint supported.
+    failThisTurn = false;
+    const r2 = await proxy(
+      new Request('http://127.0.0.1:47821/v1/messages', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': 'sk-test' },
+        body: makeLargeAnthropicBody('ok2'),
+      }),
+    );
+    expect(r2.status).toBe(200);
+    expect(seenEncodings).toEqual(['gzip', null, 'gzip']);
+
+    // Turn 3: another genuine 400 on a now-known-supported endpoint -> no retry.
+    failThisTurn = true;
+    const r3 = await proxy(
+      new Request('http://127.0.0.1:47821/v1/messages', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': 'sk-test' },
+        body: makeLargeAnthropicBody('bad3'),
+      }),
+    );
+    expect(r3.status).toBe(400);
+    expect(seenEncodings).toEqual(['gzip', null, 'gzip', 'gzip']);
+  });
+
+  it('skips gzip for loopback upstreams and when gzipUpstream is false (Workers)', async () => {
+    const seenEncodings: Array<string | null> = [];
+    globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().includes('count_tokens')) {
+        return new Response(JSON.stringify({ input_tokens: 100 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      seenEncodings.push(new Headers(init?.headers).get('content-encoding'));
+      return okAnthropicResponse();
+    };
+
+    const loopbackProxy = createProxy({
+      upstream: 'http://127.0.0.1:49449',
+      transform: { compress: false },
+    });
+    const r1 = await loopbackProxy(
+      new Request('http://127.0.0.1:47821/v1/messages', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': 'sk-test' },
+        body: makeLargeAnthropicBody('loopback'),
+      }),
+    );
+    expect(r1.status).toBe(200);
+
+    const workerProxy = createProxy({
+      upstream: 'https://api.anthropic.com',
+      gzipUpstream: false,
+      transform: { compress: false },
+    });
+    const r2 = await workerProxy(
+      new Request('http://127.0.0.1:47821/v1/messages', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': 'sk-test' },
+        body: makeLargeAnthropicBody('worker'),
+      }),
+    );
+    expect(r2.status).toBe(200);
+    expect(seenEncodings).toEqual([null, null]);
   });
 });

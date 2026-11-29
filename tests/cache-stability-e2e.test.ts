@@ -17,6 +17,7 @@
  *
  * Run just this file:  pnpm vitest run tests/cache-stability-e2e.test.ts
  */
+import { gunzipSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createProxy } from '../src/core/proxy.js';
 import { countCacheControlMarkers } from '../src/core/measurement.js';
@@ -65,12 +66,15 @@ function fakeUpstream() {
       });
     }
 
+    const rawBody = req.headers.get('content-encoding') === 'gzip'
+      ? gunzipSync(Buffer.from(await req.clone().arrayBuffer())).toString('utf8')
+      : await req.clone().text();
     main.push({
       url: req.url,
       path,
-      body: await req.clone().text(),
-      authorization: req.headers.get('authorization'),
+      body: rawBody,
       apiKey: req.headers.get('x-api-key'),
+      authorization: req.headers.get('authorization'),
     });
 
     if (path.includes('chat/completions')) {

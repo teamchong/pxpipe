@@ -1510,6 +1510,40 @@ describe('transform', () => {
     expect(cachedBlocks[0]).toBe(imageBlocks[imageBlocks.length - 1]);
     expect(cachedBlocks[0].cache_control).toEqual(cacheControl);
   });
+  it('relocates trailing cache_control when an earlier unmarked block in the prefix holds static text', async () => {
+    const cacheControl = { type: 'ephemeral' as const, ttl: '1h' as const };
+    const body = new TextEncoder().encode(
+      JSON.stringify({
+        model: 'claude',
+        messages: [{ role: 'user', content: 'hi' }],
+        system: [
+          {
+            type: 'text',
+            text: 'Important unmarked static instruction. '.repeat(2500),
+          },
+          {
+            type: 'text',
+            text: '<env>\nWorking directory: /tmp/demo\n</env>',
+            cache_control: cacheControl,
+          },
+        ],
+      }),
+    );
+
+    const { body: outBytes, info } = await transformRequest(body);
+    expect(info.compressed).toBe(true);
+
+    const rewritten = JSON.parse(new TextDecoder().decode(outBytes));
+    const rewrittenUserContent = rewritten.messages[0].content as any[];
+    const imageBlocks = rewrittenUserContent.filter((b: any) => b.type === 'image');
+    expect(imageBlocks.length).toBeGreaterThan(0);
+
+    const cachedBlocks = rewrittenUserContent.filter((b: any) => b.cache_control);
+    expect(cachedBlocks).toHaveLength(1);
+    expect(cachedBlocks[0]).toBe(imageBlocks[imageBlocks.length - 1]);
+    expect(cachedBlocks[0].cache_control).toEqual(cacheControl);
+    expect(JSON.stringify(rewritten.system ?? '')).toContain('Working directory: /tmp/demo');
+  });
 
   it('extracts env fields (cwd, platform, today, isGitRepo, branch) into info.env', async () => {
     const sys =

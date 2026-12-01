@@ -6,6 +6,11 @@ behavioral changes, patch = fixes).
 
 ## Unreleased
 
+## 0.18.2 — 2026-11-30
+
+### Fixed
+- **Signed wire headroom, byte credit, and non-monotonic history trim** (#401): fixes edge cases from #399 where `imageHeadroom(info) <= 0` skipped history collapse once client images reached ~95 and `Math.max(1, …)` erased negative headroom deficits before adding collapsed-image credits. History collapse now passes signed raw headroom, credits collapsed client image bytes in `imageByteHeadroom` and `nearByteLimit`, enforces post-collapse hard count and byte admission before committing freeze state, scans backward across non-monotonic client-image credits with exact two-bucket page rounding, and adds regression tests.
+
 ## 0.18.1 — 2026-11-29
 
 ### Fixed

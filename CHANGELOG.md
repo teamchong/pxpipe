@@ -6,6 +6,11 @@ behavioral changes, patch = fixes).
 
 ## Unreleased
 
+## 0.18.1 — 2026-11-29
+
+### Fixed
+- **History collapse stalls on image-heavy sessions** (#399): client images inside the collapsed range were charged against the history image budget even though collapsing removes them from the wire. Long sessions with many screenshots drove the budget toward 0 and skipped collapse (`imageBudgetSkips`). The budget now credits back the native images in the range being collapsed.
+
 ## 0.18.0 — 2026-11-29
 
 ### Added

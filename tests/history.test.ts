@@ -1375,3 +1375,186 @@ describe('project instructions survive history collapse', () => {
     }
   });
 });
+
+describe('collapseHistory — wireHeadroom credit, non-monotonic trim, and rounding', () => {
+  const imgBlock = (b64Chars = 160) => ({
+    type: 'image' as const,
+    source: { type: 'base64' as const, media_type: 'image/png' as const, data: 'A'.repeat(b64Chars) },
+  });
+
+  const usrWithImgs = (text: string, n: number, b64Chars = 160): Message =>
+    ({
+      role: 'user',
+      content: [{ type: 'text', text }, ...Array.from({ length: n }, () => imgBlock(b64Chars))],
+    }) as unknown as Message;
+
+  it('credits collapsed client images against negative wireHeadroom', async () => {
+    // 105 client images on the wire => signed wireHeadroom = -10.
+    // 20 of those client images sit inside the collapsible prefix, giving +10 net headroom.
+    const msgs: Message[] = [];
+    for (let i = 0; i < 16; i++) {
+      msgs.push(i === 2 ? usrWithImgs('shot turn ' + 'a'.repeat(1200), 20, 400) : i % 2 === 0 ? usr('u'.repeat(1200)) : asst('a'.repeat(1200)));
+    }
+    const { info } = await collapseHistory(msgs, () => true, {
+      keepTail: 4,
+      minCollapsePrefix: 4,
+      collapseChunk: 0,
+      imageBudget: 80,
+      wireHeadroom: -10,
+    });
+    expect(info.reason).toBeUndefined();
+    expect(info.collapsedTurns).toBeGreaterThanOrEqual(4);
+    expect(info.collapsedImages).toBeGreaterThan(0);
+    expect(info.collapsedNativeImages).toBe(20);
+    expect(info.collapsedNativeImageBytes).toBe(20 * 300);
+  });
+
+  it('rejects with over_budget when wireHeadroom is 0 and no client images sit in the collapsed range', async () => {
+    const msgs: Message[] = [];
+    for (let i = 0; i < 16; i++) {
+      msgs.push(i % 2 === 0 ? usr('u'.repeat(1200)) : asst('a'.repeat(1200)));
+    }
+    const { info } = await collapseHistory(msgs, () => true, {
+      keepTail: 4,
+      minCollapsePrefix: 4,
+      collapseChunk: 0,
+      imageBudget: 80,
+      wireHeadroom: 0,
+    });
+    expect(info.reason).toBe('over_budget');
+    expect(info.collapsedTurns).toBe(0);
+    expect(info.collapsedNativeImages).toBeUndefined();
+    expect(info.collapsedNativeImageBytes).toBeUndefined();
+  });
+
+  it('scans backward over non-monotonic fits(len) when client images arrive mid-prefix', async () => {
+    // wireHeadroom = 0:
+    //   indices 0..3: text only => budget = 0, fits = false
+    //   index 4: carries 10 client images => budget jumps to 10, fits = true for [0..6)
+    //   indices 6..11: huge text requiring > 10 pages => full range [0..12) overflows
+    // A forward scan stops at k=0 (fits=false) and exits over_budget; backward scan finds [0..6).
+    const msgs: Message[] = [
+      usr('a'.repeat(400)),
+      asst('b'.repeat(400)),
+      usr('c'.repeat(400)),
+      asst('d'.repeat(400)),
+      usrWithImgs('e'.repeat(400), 10),
+      asst('f'.repeat(400)),
+      usr('g'.repeat(400)),
+      asst('h'.repeat(120_000)),
+      usr('i'.repeat(400)),
+      asst('j'.repeat(120_000)),
+      usr('k'.repeat(400)),
+      asst('l'.repeat(120_000)),
+      usr('tail1'),
+      asst('tail2'),
+      usr('tail3'),
+      asst('tail4'),
+    ];
+    const { info } = await collapseHistory(msgs, () => true, {
+      keepTail: 4,
+      minCollapsePrefix: 4,
+      collapseChunk: 0,
+      pageChars: 10_000,
+      imageBudget: 80,
+      wireHeadroom: 0,
+    });
+    expect(info.reason).toBeUndefined();
+    expect(info.budgetTrimmed).toBe(true);
+    expect(info.collapsedTurns).toBe(7); // indices 0..6 (before huge index 7)
+    expect(info.collapsedNativeImages).toBe(10);
+  });
+
+  it('terminates cleanly without infinite loop when minCollapsePrefix is 0 and nothing fits', async () => {
+    const msgs: Message[] = [];
+    for (let i = 0; i < 10; i++) {
+      msgs.push(i % 2 === 0 ? usr('u'.repeat(1200)) : asst('a'.repeat(1200)));
+    }
+    const { info } = await collapseHistory(msgs, () => true, {
+      keepTail: 2,
+      minCollapsePrefix: 0,
+      collapseChunk: 0,
+      imageBudget: 80,
+      wireHeadroom: 0,
+    });
+    expect(info.reason).toBe('over_budget');
+    expect(info.collapsedTurns).toBe(0);
+  });
+
+  it('re-checks credit after snapping back across an open tool_use/tool_result group', async () => {
+    // Tool result at index 5 carries the only 5 client images; index 4 opens the tool_use.
+    // Indices 6..7 overflow the 5-image budget. Snapping back from index 4 excludes the
+    // tool_result at index 5, dropping budget back to 0 so index 0..3 does not fit.
+    const msgs: Message[] = [
+      usr('a'.repeat(400)),
+      asst('b'.repeat(400)),
+      usr('c'.repeat(400)),
+      asst('d'.repeat(400)),
+      asst([{ type: 'tool_use', id: 'tu1', name: 'read', input: {} }]),
+      usr([
+        {
+          type: 'tool_result',
+          tool_use_id: 'tu1',
+          content: [{ type: 'text', text: 'ok' }, ...Array.from({ length: 5 }, () => imgBlock())],
+        },
+      ]),
+      asst('x'.repeat(100_000)),
+      usr('y'.repeat(100_000)),
+      usr('tail1'),
+      asst('tail2'),
+    ];
+    const { info } = await collapseHistory(msgs, () => true, {
+      keepTail: 2,
+      minCollapsePrefix: 4,
+      collapseChunk: 0,
+      pageChars: 10_000,
+      imageBudget: 80,
+      wireHeadroom: 0,
+    });
+    // Closing at index 5 (length 6) includes both tool_use[4] and tool_result[5] with its 5 images!
+    expect(info.reason).toBeUndefined();
+    expect(info.collapsedTurns).toBe(6);
+    expect(info.collapsedNativeImages).toBe(5);
+  });
+
+  it('uses the same two-bucket page rounding in trim fits() as perfectPagesFor()', async () => {
+    // pageChars = 10_000, imageBudget = 1.
+    // Turn 0..3: assistant text ~3_000 chars (1 transcript bucket) + over-cap user prompt
+    // ~3_000 chars (1 separate user-image bucket) => combined sum is ~6_000 <= 10_000,
+    // yet two-bucket page count is ceil(3000/10000) + ceil(3000/10000) = 2 > 1.
+    // With imageBudget = 1, trim must agree that [0..4) needs 2 pages and reject over_budget
+    // (rather than falsely thinking 6_000 <= 10_000 fits in 1 page and trimming back to 4).
+    const msgs: Message[] = [
+      usr('p'.repeat(3000)), // > USER_TEXT_MAX_CHARS (2000) -> imaged in its own bucket
+      asst('a'.repeat(3000)),
+      usr('ok'),
+      asst('b'.repeat(500)),
+      usr('tail1'),
+      asst('tail2'),
+    ];
+    const { info } = await collapseHistory(msgs, () => true, {
+      keepTail: 2,
+      minCollapsePrefix: 4,
+      collapseChunk: 0,
+      pageChars: 10_000,
+      imageBudget: 1,
+    });
+    expect(info.reason).toBe('over_budget');
+    expect(info.collapsedTurns).toBe(0);
+  });
+
+  it('does not populate collapsedNativeImages on early not_profitable return', async () => {
+    const msgs: Message[] = [];
+    for (let i = 0; i < 12; i++) {
+      msgs.push(i === 2 ? usrWithImgs('shot', 5) : i % 2 === 0 ? usr('u'.repeat(1000)) : asst('a'.repeat(1000)));
+    }
+    const { info } = await collapseHistory(msgs, () => false, {
+      keepTail: 4,
+      minCollapsePrefix: 4,
+      collapseChunk: 0,
+    });
+    expect(info.reason).toBe('not_profitable');
+    expect(info.collapsedNativeImages).toBeUndefined();
+    expect(info.collapsedNativeImageBytes).toBeUndefined();
+  });
+});

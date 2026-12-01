@@ -225,3 +225,80 @@ describe('wireImages — what the provider actually counts', () => {
     expect(info.wireImages).toBe((info.imageCount ?? 0) + (info.nativeImages ?? 0));
   });
 });
+
+describe('history collapse credits collapsed client images when pre-collapse headroom is <= 0', () => {
+  beforeEach(() => resetSessionState());
+
+  it('imageHeadroom credits collapsedNativeImages back to the wire cap', () => {
+    const h = imageHeadroom({ imageCount: 10, nativeImages: 90, collapsedNativeImages: 50 } as any);
+    expect(h).toBe(ANTHROPIC_MAX_IMAGES - 5 - 10 - 90 + 50);
+  });
+
+  it('collapses older client-image turns even when nativeImages >= 95 (pre-collapse headroom <= 0)', async () => {
+    // 100 client images total: 96 sit inside older collapsible turns, 4 sit in the live tail.
+    // Pre-collapse imageHeadroom is 0 (raw headroom = -5), so the slab is skipped and the
+    // early-exit path runs runHistoryCollapseAndFinalize. Crediting the 96 collapsed client
+    // images lets history collapse proceed and drops wireImages well below ANTHROPIC_MAX_IMAGES.
+    const msgs: any[] = [];
+    for (let i = 0; i < 16; i++) {
+      msgs.push({
+        role: 'user',
+        content: [
+          { type: 'text', text: `turn ${i}: ` + big(2000) },
+          ...Array.from({ length: 6 }, () => ({
+            type: 'image',
+            source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' },
+          })),
+        ],
+      });
+      msgs.push({ role: 'assistant', content: `reply ${i}: ` + big(2000) });
+    }
+    // Live tail with 4 remaining client images
+    msgs.push(clientImages(4));
+    msgs.push({ role: 'assistant', content: 'ack 1' });
+    msgs.push({ role: 'user', content: 'live prompt' });
+
+    const { body: out, info } = await transformRequest(
+      enc({
+        model: 'claude-opus-5',
+        system: [{ type: 'text', text: 'SLAB\n' + big(50_000) }],
+        messages: msgs,
+      }),
+    );
+
+    const actual = wireImages(dec(out).messages);
+    expect(info.nativeImages).toBe(100);
+    expect(info.collapsedTurns ?? 0).toBeGreaterThan(0);
+    // Initial 10-message collapse prefix absorbs 5 user turns * 6 images = 30 client images,
+    // turning raw wireHeadroom (-5) into +25 and dropping the wire count well below 100.
+    expect(info.collapsedNativeImages ?? 0).toBe(30);
+    expect(info.wireImages).toBe(actual);
+    expect(actual).toBeLessThanOrEqual(ANTHROPIC_MAX_IMAGES);
+    expect(actual).toBeLessThan(100);
+  });
+
+  it('still refuses to add images when all 95 client images sit in the live tail (uncollapsible)', async () => {
+    const msgs: any[] = [];
+    for (let i = 0; i < 14; i++) {
+      msgs.push({ role: 'user', content: `turn ${i}: ` + big(2000) });
+      msgs.push({ role: 'assistant', content: `reply ${i}: ` + big(2000) });
+    }
+    // All 95 client images sit in the live tail so collapse cannot remove any of them.
+    msgs.push(clientImages(95));
+    msgs.push({ role: 'assistant', content: 'ack' });
+    msgs.push({ role: 'user', content: 'live prompt' });
+
+    const { body: out, info } = await transformRequest(
+      enc({
+        model: 'claude-opus-5',
+        system: [{ type: 'text', text: 'SLAB\n' + big(50_000) }],
+        messages: msgs,
+      }),
+    );
+
+    expect(info.collapsedTurns ?? 0).toBe(0);
+    expect(info.imageCount ?? 0).toBe(0);
+    expect(info.imageBudgetSkips ?? 0).toBeGreaterThan(0);
+    expect(wireImages(dec(out).messages)).toBe(95);
+  });
+});

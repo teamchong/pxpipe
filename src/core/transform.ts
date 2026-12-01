@@ -51,6 +51,9 @@ import {
   HISTORY_SYNTHETIC_INTRO,
   ANTHROPIC_MAX_IMAGES,
   ANTHROPIC_HISTORY_IMAGE_BUDGET,
+  approxImageBlockBytes,
+  messageImageBytes,
+  messageImageCount,
 } from './history.js';
 import { noteHistoryRequest, recordFreezeStep, sessionAnchorText } from './session-state.js';
 import type { GptHistoryOptions } from './openai-history.js';
@@ -706,6 +709,10 @@ export interface TransformInfo {
    *  rewrite. They occupy the same weight budget ours do, and they are never
    *  removed to make room: a caller's screenshot outranks our compression. */
   nativeImageBytes?: number;
+  /** Decoded bytes of client images that sat inside the collapsed history range.
+   *  The collapse replaces those messages, so these bytes leave the wire and
+   *  {@link imageByteHeadroom} gives their weight back. */
+  collapsedNativeImageBytes?: number;
   /** Imaging groups skipped because the byte budget, not the count cap, was
    *  exhausted. Distinct from {@link imageBudgetSkips} because the two have
    *  different fixes: one wants fewer pages, the other wants smaller ones. */
@@ -1930,16 +1937,6 @@ export async function textToImageBlocks(
   };
 }
 
-/** Best-effort byte-count of an image block's PNG payload (decoded from b64).
- *  Used only for the imageBytes telemetry; an exact value isn't worth a
- *  second base64 round-trip. */
-function approxBlockBytes(blk: ImageBlock): number {
-  const b64 = blk.source.data;
-  // base64 → bytes: every 4 chars decode to 3 bytes, minus padding.
-  const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
-  return Math.floor((b64.length * 3) / 4) - pad;
-}
-
 // --- main transform --------------------------------------------------------
 
 
@@ -1966,6 +1963,20 @@ function applyPins(req: MessagesRequest, info: TransformInfo, pins: Pin[]): void
  *  estimator predicted; the request must still land under {@link ANTHROPIC_MAX_IMAGES}. */
 const HISTORY_IMAGE_SAFETY_MARGIN = 5;
 
+/** Signed image-block headroom before the safety-margined wire cap. Negative
+ *  when client images alone already fill or exceed the cap; callers that can
+ *  remove client images (history collapse) add their credit to this raw value
+ *  so a deficit isn't silently erased by clamping at 0. */
+function rawImageHeadroom(info: TransformInfo): number {
+  return (
+    ANTHROPIC_MAX_IMAGES -
+    HISTORY_IMAGE_SAFETY_MARGIN -
+    info.imageCount -
+    (info.nativeImages ?? 0) +
+    (info.collapsedNativeImages ?? 0)
+  );
+}
+
 /**
  * Image blocks this request may still add before the provider's hard cap.
  *
@@ -1975,17 +1986,23 @@ const HISTORY_IMAGE_SAFETY_MARGIN = 5;
  * pxpipe property. Never negative; callers treat 0 as "keep it as text".
  */
 export function imageHeadroom(info: TransformInfo): number {
-  return Math.max(
-    0,
-    ANTHROPIC_MAX_IMAGES -
-      HISTORY_IMAGE_SAFETY_MARGIN -
-      info.imageCount -
-      (info.nativeImages ?? 0) +
-      (info.collapsedNativeImages ?? 0),
+  return Math.max(0, rawImageHeadroom(info));
+}
+
+/** Signed decoded-byte headroom before `limit`. Negative when caller images
+ *  already exceed `limit`; history collapse adds `collapsedNativeImageBytes`
+ *  to this unclamped value before checking atomic admission. */
+function rawImageByteHeadroom(info: TransformInfo, limit: number): number {
+  return (
+    limit -
+    info.imageBytes -
+    (info.nativeImageBytes ?? 0) +
+    (info.collapsedNativeImageBytes ?? 0)
   );
 }
 
-/** Bytes still available for image content, caller images already deducted.
+/** Bytes still available for image content, caller images already deducted
+ *  (with collapsed client images credited back once they leave the wire).
  *
  *  Separate from {@link imageHeadroom} because the two limits fail differently.
  *  The count cap is the provider's documented limit and rejects with a clear
@@ -1993,33 +2010,24 @@ export function imageHeadroom(info: TransformInfo): number {
  *  start failing as 500s, 502s, empty 200s and stalls, which read as flakiness
  *  rather than as "too big". */
 export function imageByteHeadroom(info: TransformInfo, limit: number): number {
-  return Math.max(0, limit - info.imageBytes - (info.nativeImageBytes ?? 0));
+  return Math.max(0, rawImageByteHeadroom(info, limit));
 }
 
 /** True when this request finished close enough to the budget that the next turn
  *  of the same session is likely to hit it. */
 function nearByteLimit(info: TransformInfo, limit: number): boolean {
-  return limit > 0 && info.imageBytes + (info.nativeImageBytes ?? 0) >= limit * 0.9;
+  const wireBytes =
+    info.imageBytes +
+    (info.nativeImageBytes ?? 0) -
+    (info.collapsedNativeImageBytes ?? 0);
+  return limit > 0 && wireBytes >= limit * 0.9;
 }
 
 /** Decoded bytes of the caller's own images, at both nesting levels. Runs BEFORE
  *  any rewrite, for the same reason {@link countNativeImages} does. */
 export function countNativeImageBytes(messages: readonly Message[] | undefined): number {
   let bytes = 0;
-  const add = (blk: unknown): void => {
-    const b = blk as ImageBlock | null;
-    if (b?.type === 'image' && typeof b.source?.data === 'string') bytes += approxBlockBytes(b);
-  };
-  for (const m of messages ?? []) {
-    if (!Array.isArray(m.content)) continue;
-    for (const blk of m.content) {
-      add(blk);
-      const tr = blk as ToolResultBlock | null;
-      if (tr?.type === 'tool_result' && Array.isArray(tr.content)) {
-        for (const inner of tr.content) add(inner);
-      }
-    }
-  }
+  for (const m of messages ?? []) bytes += messageImageBytes(m);
   return bytes;
 }
 
@@ -2027,19 +2035,7 @@ export function countNativeImageBytes(messages: readonly Message[] | undefined):
  *  rewrite, so it sees the client's images only — ours do not exist yet. */
 export function countNativeImages(messages: readonly Message[] | undefined): number {
   let n = 0;
-  for (const m of messages ?? []) {
-    if (!Array.isArray(m.content)) continue;
-    for (const blk of m.content) {
-      const t = (blk as { type?: string } | null)?.type;
-      if (t === 'image') n++;
-      else if (t === 'tool_result') {
-        const inner = (blk as ToolResultBlock).content;
-        if (Array.isArray(inner)) {
-          for (const ib of inner) if ((ib as { type?: string } | null)?.type === 'image') n++;
-        }
-      }
-    }
-  }
+  for (const m of messages ?? []) n += messageImageCount(m);
   return n;
 }
 
@@ -2059,9 +2055,11 @@ export function countNativeImages(messages: readonly Message[] | undefined): num
 function historyGridTuning(
   info: TransformInfo,
 ): { imageBudget: number; wireHeadroom: number; packFill: boolean; minFreezeStep: number } {
-  // The cost guard and the wire cap are passed separately: the collapse credits
-  // the wire cap with the client images it removes, which it alone can count.
-  const wireHeadroom = Math.max(1, imageHeadroom(info));
+  // The cost guard and the signed wire headroom are passed separately: the
+  // collapse credits the wire cap with the client images it removes, which it
+  // alone can count. Keep wireHeadroom signed (unclamped) so a request already
+  // at or over the cap neither gets a phantom slot nor loses its deficit.
+  const wireHeadroom = rawImageHeadroom(info);
   const session = noteHistoryRequest(info.firstUserSha8);
   return {
     imageBudget: ANTHROPIC_HISTORY_IMAGE_BUDGET,
@@ -2165,7 +2163,7 @@ async function compressToolResultsInPlace(
               // is imaged whole or kept as text whole, by count and by weight
               // alike. A half-imaged result would ship pages without the text
               // they replaced.
-              const groupBytes = imgs.reduce((sum, img) => sum + approxBlockBytes(img), 0);
+              const groupBytes = imgs.reduce((sum, img) => sum + approxImageBlockBytes(img), 0);
               if (imgs.length > imageHeadroom(info)) {
                 bumpPassthrough(info, 'image_budget');
                 info.imageBudgetSkips = (info.imageBudgetSkips ?? 0) + 1;
@@ -2180,7 +2178,7 @@ async function compressToolResultsInPlace(
               }
               (info.imagePngs ??= []).push(...rawPngs);
               (info.imageDims ??= []).push(...rawDims);
-              for (const img of imgs) info.imageBytes += approxBlockBytes(img);
+              for (const img of imgs) info.imageBytes += approxImageBlockBytes(img);
               info.imagePixels = (info.imagePixels ?? 0) + pixels;
               info.toolResultImgs = (info.toolResultImgs ?? 0) + imgs.length;
               info.imageCount += imgs.length;
@@ -2272,7 +2270,7 @@ async function compressToolResultsInPlace(
               // o.cols; when they differ the real page count can exceed the plan.
               // Verify against the actual render and drop OUR images rather than
               // ship a request the provider rejects outright.
-              const partBytes = imgs.reduce((sum, img) => sum + approxBlockBytes(img), 0);
+              const partBytes = imgs.reduce((sum, img) => sum + approxImageBlockBytes(img), 0);
               if (imgs.length > imageHeadroom(info)) {
                 bumpPassthrough(info, 'image_budget');
                 info.imageBudgetSkips = (info.imageBudgetSkips ?? 0) + 1;
@@ -2295,7 +2293,7 @@ async function compressToolResultsInPlace(
                     ? { ...img, cache_control: srcCacheControl }
                     : img;
                 newInner.push(out as ImageBlock);
-                info.imageBytes += approxBlockBytes(img);
+                info.imageBytes += approxImageBlockBytes(img);
               }
               const partFactSheet = await factSheetTextCached(innerTextRaw);
               if (partFactSheet) newInner.push({ type: 'text', text: partFactSheet });
@@ -2344,15 +2342,12 @@ async function runHistoryCollapseAndFinalize(
   pins: Pin[],
 ): Promise<{ body: Uint8Array; info: TransformInfo; changed: boolean }> {
   let collapsedFlag = false;
-  // Same wire cap as every other imaging path: the collapse buys tokens with
-  // image blocks, and a request whose client images already fill the cap has
-  // none left to spend. `historyGridTuning` floors the budget at 1, so without
-  // this guard a full wire would still emit exactly one image — and 400.
-  if (imageHeadroom(info) <= 0) {
-    bumpPassthrough(info, 'image_budget');
-    info.imageBudgetSkips = (info.imageBudgetSkips ?? 0) + 1;
-    info.historyReason ??= 'too_many_images';
-  } else if (Array.isArray(req.messages) && req.messages.length > 0) {
+  // Do NOT short-circuit on imageHeadroom(info) <= 0 here: collapsing older
+  // messages removes any client images inside the collapsed range from the
+  // wire and credits their slots back. `historyGridTuning` passes the signed
+  // raw headroom, so collapseHistory rejects (`over_budget`) whenever the
+  // credited budget is still <= 0 (e.g. client images all sit in the live tail).
+  if (Array.isArray(req.messages) && req.messages.length > 0) {
     const historyCpt = opts.charsPerToken !== undefined
       ? o.charsPerToken
       : HISTORY_CHARS_PER_TOKEN;
@@ -2408,30 +2403,44 @@ async function runHistoryCollapseAndFinalize(
         minFreezeStep: tuning.minFreezeStep,
       },
     );
-    recordFreezeStep(info.firstUserSha8, histInfo.freezeStep);
-    if (histInfo.freezeStep !== undefined) info.historyFreezeStep = histInfo.freezeStep;
-    if (histInfo.budgetTrimmed) info.historyBudgetTrimmed = true;
     if (tuning.packFill) info.historyPackFill = true;
-    // Atomic admission by weight. The collapse is one semantic group: applying
-    // it means every collapsed message becomes pages, so a group that does not
-    // fit the byte budget is not applied at all and the original text stands.
-    // Rendering it first and discarding it costs CPU, which is the cheap half of
-    // the trade: the alternative is estimating PNG size from character counts and
-    // being wrong on the request that mattered.
+    // Atomic admission by hard wire count and decoded weight. Both credit the
+    // client images that leave the wire with the collapsed range (added to the
+    // unclamped raw headroom so a pre-collapse deficit isn't erased).
+    const postCollapseHardCountHeadroom =
+      ANTHROPIC_MAX_IMAGES -
+      info.imageCount -
+      (info.nativeImages ?? 0) +
+      (info.collapsedNativeImages ?? 0) +
+      (histInfo.collapsedNativeImages ?? 0);
+    const postCollapseByteHeadroom =
+      rawImageByteHeadroom(info, o.maxImageBytes) +
+      (histInfo.collapsedNativeImageBytes ?? 0);
     if (
       histInfo.collapsedTurns > 0 &&
-      histInfo.collapsedImageBytes > imageByteHeadroom(info, o.maxImageBytes)
+      histInfo.collapsedImages > postCollapseHardCountHeadroom
+    ) {
+      bumpPassthrough(info, 'image_budget');
+      info.imageBudgetSkips = (info.imageBudgetSkips ?? 0) + 1;
+      info.historyReason = 'too_many_images';
+    } else if (
+      histInfo.collapsedTurns > 0 &&
+      histInfo.collapsedImageBytes > postCollapseByteHeadroom
     ) {
       bumpPassthrough(info, 'image_budget');
       info.imageByteSkips = (info.imageByteSkips ?? 0) + 1;
       info.historyReason = 'image_bytes';
     } else if (histInfo.collapsedTurns > 0) {
+      recordFreezeStep(info.firstUserSha8, histInfo.freezeStep);
+      if (histInfo.freezeStep !== undefined) info.historyFreezeStep = histInfo.freezeStep;
+      if (histInfo.budgetTrimmed) info.historyBudgetTrimmed = true;
       req.messages = newMessages;
       info.collapsedTurns = histInfo.collapsedTurns;
       info.collapsedChars = histInfo.collapsedChars;
       info.collapsedImages = histInfo.collapsedImages;
       info.imageCount += histInfo.collapsedImages;
       info.collapsedNativeImages = histInfo.collapsedNativeImages;
+      info.collapsedNativeImageBytes = histInfo.collapsedNativeImageBytes;
       info.imageBytes += histInfo.collapsedImageBytes;
       info.imagePixels = (info.imagePixels ?? 0) + histInfo.collapsedImagePixels;
       // Register the rendered (colored) history PNGs into the dashboard image ring
@@ -2450,6 +2459,10 @@ async function runHistoryCollapseAndFinalize(
       collapsedFlag = true;
     } else if (histInfo.reason) {
       info.historyReason = histInfo.reason;
+      if (histInfo.reason === 'over_budget') {
+        bumpPassthrough(info, 'image_budget');
+        info.imageBudgetSkips = (info.imageBudgetSkips ?? 0) + 1;
+      }
     }
   }
   // tool_results are imaged on their own merits, not only when the slab is: a
@@ -3040,30 +3053,44 @@ export async function transformRequest(
         minFreezeStep: tuning.minFreezeStep,
       },
     );
-    recordFreezeStep(info.firstUserSha8, histInfo.freezeStep);
-    if (histInfo.freezeStep !== undefined) info.historyFreezeStep = histInfo.freezeStep;
-    if (histInfo.budgetTrimmed) info.historyBudgetTrimmed = true;
     if (tuning.packFill) info.historyPackFill = true;
-    // Atomic admission by weight. The collapse is one semantic group: applying
-    // it means every collapsed message becomes pages, so a group that does not
-    // fit the byte budget is not applied at all and the original text stands.
-    // Rendering it first and discarding it costs CPU, which is the cheap half of
-    // the trade: the alternative is estimating PNG size from character counts and
-    // being wrong on the request that mattered.
+    // Atomic admission by hard wire count and decoded weight. Both credit the
+    // client images that leave the wire with the collapsed range (added to the
+    // unclamped raw headroom so a pre-collapse deficit isn't erased).
+    const postCollapseHardCountHeadroom =
+      ANTHROPIC_MAX_IMAGES -
+      info.imageCount -
+      (info.nativeImages ?? 0) +
+      (info.collapsedNativeImages ?? 0) +
+      (histInfo.collapsedNativeImages ?? 0);
+    const postCollapseByteHeadroom =
+      rawImageByteHeadroom(info, o.maxImageBytes) +
+      (histInfo.collapsedNativeImageBytes ?? 0);
     if (
       histInfo.collapsedTurns > 0 &&
-      histInfo.collapsedImageBytes > imageByteHeadroom(info, o.maxImageBytes)
+      histInfo.collapsedImages > postCollapseHardCountHeadroom
+    ) {
+      bumpPassthrough(info, 'image_budget');
+      info.imageBudgetSkips = (info.imageBudgetSkips ?? 0) + 1;
+      info.historyReason = 'too_many_images';
+    } else if (
+      histInfo.collapsedTurns > 0 &&
+      histInfo.collapsedImageBytes > postCollapseByteHeadroom
     ) {
       bumpPassthrough(info, 'image_budget');
       info.imageByteSkips = (info.imageByteSkips ?? 0) + 1;
       info.historyReason = 'image_bytes';
     } else if (histInfo.collapsedTurns > 0) {
+      recordFreezeStep(info.firstUserSha8, histInfo.freezeStep);
+      if (histInfo.freezeStep !== undefined) info.historyFreezeStep = histInfo.freezeStep;
+      if (histInfo.budgetTrimmed) info.historyBudgetTrimmed = true;
       req.messages = newMessages;
       info.collapsedTurns = histInfo.collapsedTurns;
       info.collapsedChars = histInfo.collapsedChars;
       info.collapsedImages = histInfo.collapsedImages;
       info.imageCount += histInfo.collapsedImages;
       info.collapsedNativeImages = histInfo.collapsedNativeImages;
+      info.collapsedNativeImageBytes = histInfo.collapsedNativeImageBytes;
       info.imageBytes += histInfo.collapsedImageBytes;
       info.imagePixels = (info.imagePixels ?? 0) + histInfo.collapsedImagePixels;
       // Register the rendered (colored) history PNGs into the dashboard image ring
@@ -3094,6 +3121,10 @@ export async function transformRequest(
       }
     } else if (histInfo.reason) {
       info.historyReason = histInfo.reason;
+      if (histInfo.reason === 'over_budget') {
+        bumpPassthrough(info, 'image_budget');
+        info.imageBudgetSkips = (info.imageBudgetSkips ?? 0) + 1;
+      }
     }
   }
 

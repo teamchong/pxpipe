@@ -206,3 +206,89 @@ describe('telemetry distinguishes the two ceilings', () => {
     expect(info.imageBytesNearLimit).toBe(true);
   });
 });
+
+describe('history collapse credits collapsed client image bytes', () => {
+  beforeEach(() => resetSessionState());
+
+  it('imageByteHeadroom credits collapsedNativeImageBytes back to the byte ceiling', () => {
+    const h = imageByteHeadroom(
+      { imageBytes: 100, nativeImageBytes: 900, collapsedNativeImageBytes: 600 } as any,
+      1_000,
+    );
+    expect(h).toBe(600);
+  });
+
+  it('allows history collapse when pre-collapse client images exceed maxImageBytes but sit inside the collapsed range', async () => {
+    // 5 older turns (indices 0, 2, 4, 6, 8 — all inside the initial 10-message collapse prefix)
+    // each carry a 10 KB client screenshot (50 KB total). With maxImageBytes = 40 KB, pre-collapse
+    // byte headroom is 0 (raw = -10 KB), so the slab skips, but history collapse removes those
+    // 50 KB of client images and emits a small set of history PNGs well under 40 KB.
+    const msgs: Message[] = [];
+    for (let i = 0; i < 12; i++) {
+      msgs.push(
+        i < 5
+          ? ({
+              role: 'user',
+              content: [{ type: 'text', text: `turn ${i}: ` + 'a'.repeat(1500) }, callerImage(10_000)],
+            } as unknown as Message)
+          : { role: 'user', content: `turn ${i}: ` + 'b'.repeat(1500) },
+      );
+      msgs.push({ role: 'assistant', content: `reply ${i}: ` + 'c'.repeat(1500) });
+    }
+    msgs.push({ role: 'user', content: 'live question' });
+
+    const limit = 40_000;
+    const { body: out, info } = await transformRequest(
+      enc({
+        model: 'claude-3-5-sonnet',
+        system: [{ type: 'text', text: 'SLAB\n' + 'x'.repeat(60_000) }],
+        messages: msgs,
+      }),
+      { maxImageBytes: limit },
+    );
+
+    expect(info.nativeImageBytes ?? 0).toBeGreaterThan(45_000);
+    expect(info.collapsedTurns ?? 0).toBeGreaterThan(0);
+    expect(info.historyReason).toBe('collapsed');
+    expect(info.collapsedNativeImageBytes ?? 0).toBeGreaterThan(45_000);
+    const wire = wireImageBytes(dec(out).messages);
+    expect(wire).toBeLessThanOrEqual(limit);
+    expect(wire).toBeLessThan(limit * 0.9);
+    expect(info.imageBytesNearLimit).toBeUndefined();
+  });
+
+  it('rejects history collapse when uncollapsed live-tail client image bytes already exceed maxImageBytes', async () => {
+    // 10 KB in an older collapsible turn + 45 KB in the live tail, with maxImageBytes = 40 KB.
+    // Even after crediting the 10 KB collapsed image, remaining wire bytes (45 KB + history PNGs)
+    // exceed 40 KB, so history collapse must be atomically rejected with historyReason = 'image_bytes'.
+    const msgs: Message[] = [];
+    for (let i = 0; i < 12; i++) {
+      msgs.push(
+        i === 1
+          ? ({
+              role: 'user',
+              content: [{ type: 'text', text: `turn ${i}: ` + 'a'.repeat(1500) }, callerImage(10_000)],
+            } as unknown as Message)
+          : { role: 'user', content: `turn ${i}: ` + 'b'.repeat(1500) },
+      );
+      msgs.push({ role: 'assistant', content: `reply ${i}: ` + 'c'.repeat(1500) });
+    }
+    msgs.push({
+      role: 'user',
+      content: [{ type: 'text', text: 'live screenshot' }, callerImage(45_000)],
+    } as unknown as Message);
+
+    const { info } = await transformRequest(
+      enc({
+        model: 'claude-3-5-sonnet',
+        system: [{ type: 'text', text: 'SLAB\n' + 'x'.repeat(60_000) }],
+        messages: msgs,
+      }),
+      { maxImageBytes: 40_000 },
+    );
+
+    expect(info.collapsedTurns ?? 0).toBe(0);
+    expect(info.historyReason).toBe('image_bytes');
+    expect(info.imageByteSkips ?? 0).toBeGreaterThan(0);
+  });
+});

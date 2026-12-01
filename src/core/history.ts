@@ -88,7 +88,8 @@ export interface HistoryCollapseOptions {
    *  the estimate fits; if even a single chunk cannot fit, the collapse range is
    *  trimmed from the tail and the remainder stays live text. 0 = unlimited. */
   imageBudget: number;
-  /** Wire-cap headroom with EVERY client image already deducted. Client images
+  /** Signed wire-cap headroom with EVERY client image already deducted (may be
+   *  <= 0 when client images alone fill or exceed the cap). Client images
    *  inside the collapsed range leave the wire with their messages, so the
    *  collapse credits them back: the effective budget for a range ending at
    *  `len` is min(imageBudget, wireHeadroom + client images in the range).
@@ -118,8 +119,17 @@ export const ANTHROPIC_MAX_IMAGES = 100;
  *  further with the count it has already emitted for this very request. */
 export const ANTHROPIC_HISTORY_IMAGE_BUDGET = 80;
 
+/** Best-effort decoded byte count of a base64 image block. Used for image-byte
+ *  headroom and telemetry; an exact value isn't worth a second base64 round-trip. */
+export function approxImageBlockBytes(blk: ImageBlock): number {
+  const b64 = blk.source.data;
+  // base64 → bytes: every 4 chars decode to 3 bytes, minus padding.
+  const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+  return Math.floor((b64.length * 3) / 4) - pad;
+}
+
 /** Image blocks a message carries, top-level and inside tool_results. */
-function messageImageCount(m: Message): number {
+export function messageImageCount(m: Message): number {
   if (!Array.isArray(m.content)) return 0;
   let n = 0;
   for (const blk of m.content) {
@@ -133,6 +143,24 @@ function messageImageCount(m: Message): number {
     }
   }
   return n;
+}
+
+/** Decoded bytes of image blocks a message carries, top-level and inside tool_results. */
+export function messageImageBytes(m: Message): number {
+  if (!Array.isArray(m.content)) return 0;
+  let bytes = 0;
+  const add = (blk: unknown): void => {
+    const b = blk as ImageBlock | null;
+    if (b?.type === 'image' && typeof b.source?.data === 'string') bytes += approxImageBlockBytes(b);
+  };
+  for (const blk of m.content) {
+    add(blk);
+    const tr = blk as ToolResultBlock | null;
+    if (tr?.type === 'tool_result' && Array.isArray(tr.content)) {
+      for (const inner of tr.content) add(inner);
+    }
+  }
+  return bytes;
 }
 
 export const HISTORY_DEFAULTS: HistoryCollapseOptions = {
@@ -195,6 +223,8 @@ export interface HistoryCollapseInfo {
   budgetTrimmed?: boolean;
   /** Client image blocks inside the collapsed range, now off the wire. */
   collapsedNativeImages?: number;
+  /** Decoded bytes of client images inside the collapsed range, now off the wire. */
+  collapsedNativeImageBytes?: number;
   /** Dropped codepoints from the history render, merged into the
    *  transform-wide map by the caller. */
   droppedChars: number;
@@ -830,11 +860,13 @@ export async function collapseHistory(
   // the estimate silently under-counts and the wire limit is what finds out.
   const userImgLen: number[] = [];
   const nativeImg: number[] = [];
+  const nativeImgBytes: number[] = [];
   for (let i = protectedPrefix; i < collapseLen; i++) {
-    nativeImg.push(messageImageCount(messages[i]!));
+    const m = messages[i]!;
+    nativeImg.push(messageImageCount(m));
+    nativeImgBytes.push(messageImageBytes(m));
     const seg = messagesToHistorySegments(messages, i + 1, i).text;
     msgLen.push(seg.length === 0 ? 0 : seg.length + 2); // +2 = the "\n\n" joiner
-    const m = messages[i]!;
     const typed = m.role === 'user' ? typedUserText(m.content) : '';
     userImgLen.push(typed && typed.length > USER_TEXT_MAX_CHARS ? typed.length + 20 : 0);
   }
@@ -844,44 +876,71 @@ export async function collapseHistory(
     return n;
   };
   const sumLen = (from: number, to: number): number => sumOf(msgLen, from, to);
+  const toPrefix = (arr: number[]): number[] => {
+    const p = new Array<number>(arr.length + 1);
+    p[0] = 0;
+    for (let i = 0; i < arr.length; i++) p[i + 1] = p[i]! + arr[i]!;
+    return p;
+  };
+  const msgPrefix = toPrefix(msgLen);
+  const userImgPrefix = toPrefix(userImgLen);
+  const nativeImgPrefix = toPrefix(nativeImg);
+  const nativeImgBytesPrefix = toPrefix(nativeImgBytes);
   // Image budget for collapsing messages [protectedPrefix, len).
   const budgetFor = (len: number): number =>
-    Math.min(costBudget, wireHeadroom + sumOf(nativeImg, 0, len - protectedPrefix));
-  const perfectPages =
-    Math.ceil(sumLen(0, msgLen.length) / pageChars) +
-    Math.ceil(sumOf(userImgLen, 0, userImgLen.length) / pageChars);
-  if (perfectPages > budgetFor(collapseLen)) {
-    // Even a perfectly packed render of the full range overflows. Keep the OLDEST
-    // messages collapsed (the frozen prefix must stay anchored at protectedPrefix
-    // or every cached chunk re-keys) and leave the tail as live text.
-    let acc = 0;
-    let k = 0;
-    while (
-      k < msgLen.length &&
-      acc + msgLen[k]! + userImgLen[k]! <= budgetFor(protectedPrefix + k + 1) * pageChars
-    ) {
-      acc += msgLen[k]! + userImgLen[k]!;
-      k++;
+    Math.min(costBudget, wireHeadroom + nativeImgPrefix[len - protectedPrefix]!);
+  const perfectPagesFor = (len: number): number => {
+    const n = len - protectedPrefix;
+    return (
+      Math.ceil(msgPrefix[n]! / pageChars) +
+      Math.ceil(userImgPrefix[n]! / pageChars)
+    );
+  };
+  // Use the same two-bucket page ceiling as perfectPagesFor so entry and trim
+  // checks agree exactly, and require positive remaining budget (wireHeadroom
+  // can be <= 0 when client images fill the wire).
+  const fits = (len: number): boolean => {
+    const b = budgetFor(len);
+    return b > 0 && perfectPagesFor(len) <= b;
+  };
+  if (!fits(collapseLen)) {
+    // Even a perfectly packed render of the full range overflows. Keep the
+    // LARGEST closed prefix anchored at protectedPrefix that fits (anchoring
+    // preserves cached chunks) and leave the tail as live text.
+    //
+    // Scan BACKWARD from collapseLen - 1 because fits(len) is NON-MONOTONIC:
+    // budgetFor(len) jumps whenever a message carries client images that the
+    // collapse removes from the wire, so a longer prefix can fit even when a
+    // shorter text-only prefix did not.
+    const minLen = Math.max(protectedPrefix + 1, protectedPrefix + o.minCollapsePrefix);
+    let cursor = collapseLen - 1;
+    let trimmedLen = 0;
+    while (cursor >= minLen) {
+      if (!fits(cursor)) {
+        cursor--;
+        continue;
+      }
+      const candidate = findClosedPrefixBoundary(messages, cursor) + 1;
+      if (candidate < minLen) break;
+      if (candidate === cursor || fits(candidate)) {
+        trimmedLen = candidate;
+        break;
+      }
+      // Snapping back to a closed boundary un-collapsed messages carrying
+      // client images and dropped fits() below budget. No closed boundary
+      // exists in (candidate, cursor], so skip straight to candidate - 1.
+      cursor = candidate - 1;
     }
-    let trimmedLen = findClosedPrefixBoundary(messages, protectedPrefix + k) + 1;
-    // Snapping back to a closed boundary un-collapses messages, and any client
-    // images they carry return to the wire. Re-check against the smaller credit.
-    const fits = (len: number): boolean =>
-      sumLen(0, len - protectedPrefix) + sumOf(userImgLen, 0, len - protectedPrefix) <=
-      budgetFor(len) * pageChars;
-    while (trimmedLen - protectedPrefix >= o.minCollapsePrefix && !fits(trimmedLen)) {
-      trimmedLen = findClosedPrefixBoundary(messages, trimmedLen - 1) + 1;
-    }
-    if (trimmedLen - protectedPrefix < o.minCollapsePrefix) {
+    if (trimmedLen < minLen) {
       info.reason = 'over_budget';
       return { messages, info };
     }
     collapseLen = trimmedLen;
     msgLen.length = collapseLen - protectedPrefix;
+    userImgLen.length = collapseLen - protectedPrefix;
     info.budgetTrimmed = true;
   }
   const budget = budgetFor(collapseLen);
-  info.collapsedNativeImages = sumOf(nativeImg, 0, collapseLen - protectedPrefix);
 
   // Exclude slab messages (protectedPrefix) from serialization.
   const text = messagesToHistoryText(messages, collapseLen, protectedPrefix);
@@ -1078,6 +1137,8 @@ export async function collapseHistory(
   info.collapsedTurns = collapseLen - protectedPrefix;
   info.collapsedChars = text.length;
   info.collapsedImages = imageCount;
+  info.collapsedNativeImages = nativeImgPrefix[collapseLen - protectedPrefix]!;
+  info.collapsedNativeImageBytes = nativeImgBytesPrefix[collapseLen - protectedPrefix]!;
   if (carryOverOrdinal >= 0) info.carryOverImageOrdinal = carryOverOrdinal;
   // [slab, history image, live tail] — slab cache_control anchor stays at the front.
   return { messages: [...head, syntheticUser, ...tail], info };

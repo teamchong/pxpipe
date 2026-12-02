@@ -199,9 +199,14 @@ interface ResponsesRequest {
   [k: string]: unknown;
 }
 
-function responsesCacheBreakpoint(req: ResponsesRequest, profile: GptModelProfile): Record<string, unknown> {
+function responsesCacheBreakpoint(
+  req: ResponsesRequest,
+  profile: GptModelProfile,
+  opts?: Pick<OpenAIResolvedOptions, 'cacheBreakpoints'>,
+): Record<string, unknown> {
+  const enabled = opts?.cacheBreakpoints ?? profile.cacheBreakpoints;
   const mode = (req.prompt_cache_options as { mode?: string } | undefined)?.mode;
-  return profile.cacheBreakpoints && (mode === undefined || mode === 'implicit')
+  return enabled && (mode === undefined || mode === 'implicit')
     ? { prompt_cache_breakpoint: { mode: 'explicit' } }
     : {};
 }
@@ -299,6 +304,7 @@ interface OpenAIResolvedOptions {
   reflow: boolean;
   collapseHistory: boolean;
   gptHistory?: Partial<GptHistoryOptions>;
+  cacheBreakpoints?: boolean;
 }
 
 const DEFAULTS: OpenAIResolvedOptions = {
@@ -321,6 +327,7 @@ function resolveOptions(opts: TransformOptions): OpenAIResolvedOptions {
     reflow: opts.reflow ?? DEFAULTS.reflow,
     collapseHistory: opts.collapseHistory ?? DEFAULTS.collapseHistory,
     gptHistory: opts.gptHistory,
+    cacheBreakpoints: opts.cacheBreakpoints,
   };
 }
 
@@ -1060,7 +1067,7 @@ async function applyResponsesHistoryCollapse(
         for (const token of extractFactSheetTokens(sheet)) coveredSheetTokens.add(token);
       }
     }
-    content.push({ type: 'input_text', text: outro, ...responsesCacheBreakpoint(req, profile) });
+    content.push({ type: 'input_text', text: outro, ...responsesCacheBreakpoint(req, profile, o) });
     info.nativeInjectedTokens = (info.nativeInjectedTokens ?? 0)
       + gptTextTokens(intro + sheet + outro);
     replacements.set(segment.insertAt, { role: 'user', content });
@@ -1511,7 +1518,7 @@ export async function transformOpenAIResponses(
   info.imageSourceTexts = images.map(() => info.imageSourceText);
 
   const imagePartsResp: ResponsesInputImagePart[] = images.map((img) => responsesImagePart(img, req.model));
-  const endMarker: ResponsesInputTextPart = { type: 'input_text', text: '[End of rendered GPT system/tool context.]', ...responsesCacheBreakpoint(req, profile) };
+  const endMarker: ResponsesInputTextPart = { type: 'input_text', text: '[End of rendered GPT system/tool context.]', ...responsesCacheBreakpoint(req, profile, o) };
   // Verbatim fact-sheet (see src/core/factsheet.ts): exact tokens that survive OCR loss.
   const slabFactSheet = factSheetText(combinedRaw, profile.factSheetFormat);
   const slabFactSheetPart: ResponsesInputTextPart[] = slabFactSheet

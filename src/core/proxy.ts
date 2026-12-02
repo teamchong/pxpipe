@@ -1745,6 +1745,19 @@ function resolveOpenAIUpstream(
   return openAIUpstream;
 }
 
+/** True when a Responses request targets the ChatGPT Codex backend
+ *  (`chatgpt.com/backend-api/codex/*`), which rejects OpenAI API's
+ *  `prompt_cache_breakpoint` field with HTTP 400. */
+function isChatGPTCodexUpstream(req: Request, pathname: string, resolvedUpstream: string): boolean {
+  if (isChatGPTCodexPath(pathname)) return true;
+  if (extractHostname(req.headers.get('host')) === 'chatgpt.com') return true;
+  try {
+    return new URL(resolvedUpstream).hostname.toLowerCase() === 'chatgpt.com';
+  } catch {
+    return false;
+  }
+}
+
 /** Build the proxy fetch handler. */
 export function createProxy(config: ProxyConfig = {}) {
   const modelRoutes = new Map<string, 'openai' | 'cloudflare'>();
@@ -2188,6 +2201,11 @@ let responseContentType: string | undefined;
         // Local render+encode cost only. The Google branch below issues upstream
         // count_tokens probes, so the timer closes here rather than after them —
         // otherwise network latency would be charged to our own CPU.
+        const responsesOpts =
+          effectiveOpts?.cacheBreakpoints === undefined
+          && isChatGPTCodexUpstream(req, url.pathname, resolvedOpenAIUpstream)
+            ? { ...effectiveOpts, cacheBreakpoints: false }
+            : effectiveOpts;
         const tTransform = Date.now();
         let r = isGoogle
           ? await transformGoogleGenerateContent(bodyIn, model!, effectiveOpts)
@@ -2199,7 +2217,7 @@ let responseContentType: string | undefined;
                 : await transformRequest(bodyIn, { ...effectiveOpts, model: effectiveModel ?? undefined })
             : isOpenAIChat
               ? await transformOpenAIChatCompletions(bodyIn, effectiveOpts)
-              : await transformOpenAIResponses(bodyIn, effectiveOpts);
+              : await transformOpenAIResponses(bodyIn, responsesOpts);
         transformMs = Date.now() - tTransform;
         // Defer Gemini :countTokens until after upstream response headers arrive (zero TTFT
         // overhead) and skip it altogether on Cloud Code PA (/v1internal:*) and Cloudflare AI

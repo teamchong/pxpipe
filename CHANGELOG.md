@@ -6,6 +6,11 @@ behavioral changes, patch = fixes).
 
 ## Unreleased
 
+## 0.18.3 — 2026-12-01
+
+### Fixed
+- **Session cache-liveness poisoning, gzip retry blacklisting, and carry-over anchor clobbering** (#403): fixes four state-machine bugs uncovered by TLA+ model checking with `everystate`. Guards `noteCacheOutcome` on `upstreamRes.ok && usage` so transient `529`/`503`/`429` responses and aborted streams no longer overwrite `lastCacheAlive` with `false` and trigger cold cache-busting repacks on the next turn; clears `cacheDead` in `noteCacheOutcome` when a concurrent request succeeds with a live cache read/write; poisons outbound gzip capability caching only when an uncompressed retry succeeds (`2xx`) or clears a `415` with a non-transient non-`415` response; and skips relocating the slab `cache_control` marker onto a carry-over history image that already carries a caller mid-history marker (preserving marker count and `1h` TTL). Adds TLA+ specs (`SessionCacheLiveness`, `GzipCapabilityCache`, `AnthropicCacheAnchor`) checked exhaustively and against real implementation traces in CI via `tests/formal-verification.test.ts`.
+
 ## 0.18.2 — 2026-11-30
 
 ### Fixed

@@ -6,6 +6,15 @@ behavioral changes, patch = fixes).
 
 ## Unreleased
 
+## 0.18.4 — 2026-12-02
+
+### Fixed
+- **ChatGPT Codex `prompt_cache_breakpoint` suppression and profile override** (#413, fixes #357): suppresses OpenAI API's `prompt_cache_breakpoint` field when compressing Responses requests targeting ChatGPT's Codex backend (`/backend-api/codex/*`, `Host: chatgpt.com`, or a resolved `chatgpt.com` upstream), preventing HTTP 400 errors on GPT profiles that default to `cacheBreakpoints: true` (`gpt-5.6-sol`, `gpt-6.1-sol`, `gpt-6-astra`), and honors boolean `cacheBreakpoints` overrides in `PXPIPE_GPT_PROFILES`.
+- **Anthropic SSE input usage preservation** (#406, fixes #405): prevents output-only `message_delta` SSE events from overwriting `input_tokens`, `cache_creation_input_tokens`, and `cache_read_input_tokens` captured in `message_start`, avoiding false 100% savings metrics and cold cache-busting repacks on Anthropic streaming sessions.
+
+### Changed
+- **Antigravity consumer ToS warning** (#412, #381): removes the `pxpipe warp -- agy` recommendation from `README.md` in favor of standard Gemini API keys (`generativelanguage.googleapis.com`) and surfaces prominent Google Terms of Service Section 6(b) warnings in `README.md` and the live dashboard when Cloud Code PA `/v1internal:*` traffic is detected.
+
 ## 0.18.3 — 2026-12-01
 
 ### Fixed

@@ -18,6 +18,7 @@ import type { StatsPayload, RecentPayload } from '../src/dashboard/types.js';
 import {
   renderHeaderFragment,
   renderPage,
+  renderRecentFragment,
   renderStatsTableFragment,
 } from '../src/dashboard/fragments.js';
 
@@ -1241,5 +1242,62 @@ describe('stats table: event-based cache hit rate', () => {
     const evRow = /<td>cache hit \(by events\)<\/td><td class="num">([^<]*)<\/td>/.exec(html);
     expect(evRow, 'the "cache hit (by events)" row must exist').not.toBeNull();
     expect(evRow![1]).toBe('66.7%'); // not '-', which is what the dead field produced
+  });
+});
+describe('Antigravity / CloudCode PA ToS warning', () => {
+  it('shows a warning in Connect an agent on the main dashboard page', () => {
+    const html = renderPage({ host: '127.0.0.1:47821', port: 47821 });
+    expect(html).toContain('pxpipe warp -- agy');
+    expect(html).toContain('https://antigravity.google/terms');
+    expect(html).toContain('Section 6(b)');
+  });
+
+  it('shows a live warning banner in recent requests only for /v1internal:* inference traffic', async () => {
+    // Standard pay-per-token Gemini API key route must not trigger the Antigravity warning
+    dash.update({
+      method: 'POST',
+      path: '/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse',
+      model: 'gemini-4-neon',
+      accountingProvider: 'google',
+      status: 200,
+      durationMs: 250,
+      info: {
+        compressed: true,
+        origChars: 10_000,
+        compressedChars: 1_000,
+        imageCount: 2,
+        imageBytes: 50_000,
+        staticChars: 0,
+        dynamicChars: 0,
+        dynamicBlockCount: 0,
+      },
+    });
+    const cleanHtml = renderRecentFragment((await dash.serveRecent().json()) as RecentPayload);
+    expect(cleanHtml).not.toContain('antigravity.google/terms');
+    expect(cleanHtml).not.toContain('/v1internal:*');
+
+    // Consumer Antigravity / CloudCode PA /v1internal:* route triggers the warning banner
+    dash.update({
+      method: 'POST',
+      path: '/v1internal:streamGenerateContent?alt=sse',
+      model: 'gemini-4-neon',
+      accountingProvider: 'google',
+      status: 200,
+      durationMs: 250,
+      info: {
+        compressed: true,
+        origChars: 10_000,
+        compressedChars: 1_000,
+        imageCount: 2,
+        imageBytes: 50_000,
+        staticChars: 0,
+        dynamicChars: 0,
+        dynamicBlockCount: 0,
+      },
+    });
+    const warnedHtml = renderRecentFragment((await dash.serveRecent().json()) as RecentPayload);
+    expect(warnedHtml).toContain('1 of the last 2 requests routed through Google Antigravity / CloudCode PA');
+    expect(warnedHtml).toContain('https://antigravity.google/terms');
+    expect(warnedHtml).toContain('Section 6(b)');
   });
 });

@@ -144,9 +144,11 @@ export interface TransformOptions {
    *  for every block rendered to images. Off by default (entries inflate `info`;
    *  only a stateful harness can use them). */
   emitRecoverable?: boolean;
+  /** Override profile.cacheBreakpoints for OpenAI Responses (e.g. false on ChatGPT Codex, which rejects prompt_cache_breakpoint with 400). */
+  cacheBreakpoints?: boolean;
 }
 
-const DEFAULTS: Required<TransformOptions> = {
+const DEFAULTS: Omit<Required<TransformOptions>, 'cacheBreakpoints'> = {
   compress: true,
   compressTools: true,
   compressToolResults: true,

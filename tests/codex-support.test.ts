@@ -929,3 +929,154 @@ describe('OpenAI Responses previous_response_id detection and dashboard warnings
     }
   });
 });
+
+describe('ChatGPT Codex prompt_cache_breakpoint gating and PXPIPE_GPT_PROFILES override (#357)', () => {
+  const prevProfiles = process.env.PXPIPE_GPT_PROFILES;
+
+  afterEach(() => {
+    if (prevProfiles === undefined) delete process.env.PXPIPE_GPT_PROFILES;
+    else process.env.PXPIPE_GPT_PROFILES = prevProfiles;
+  });
+
+  const collectBreakpoints = (payload: Record<string, unknown>): unknown[] => {
+    const found: unknown[] = [];
+    const input = Array.isArray(payload.input) ? payload.input : [];
+    for (const item of input) {
+      if (!item || typeof item !== 'object' || !('content' in item)) continue;
+      if (!Array.isArray(item.content)) continue;
+      for (const part of item.content) {
+        if (part && typeof part === 'object' && 'prompt_cache_breakpoint' in part) {
+          found.push(part.prompt_cache_breakpoint);
+        }
+      }
+    }
+    return found;
+  };
+
+  const makeHistoryPayload = (model = 'gpt-5.6-sol'): string => {
+    const input: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < 16; i++) {
+      input.push({ role: 'user', content: [{ type: 'input_text', text: `User turn ${i}: ${'alpha '.repeat(250)}` }] });
+      input.push({ role: 'assistant', content: [{ type: 'output_text', text: `Assistant turn ${i}: ${'beta '.repeat(250)}` }] });
+    }
+    input.push({ role: 'user', content: [{ type: 'input_text', text: 'Reply with exactly: pxpipe OK' }] });
+    return JSON.stringify({
+      model,
+      stream: true,
+      instructions: 'You are Codex, an engineering assistant. '.repeat(250),
+      input,
+    });
+  };
+
+  it('omits prompt_cache_breakpoint on /backend-api/codex/responses (slab and collapsed history) while keeping it on /v1/responses', async () => {
+    const seenBodies: Record<string, Record<string, unknown>> = {};
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const raw = init?.body instanceof Uint8Array
+        ? new TextDecoder().decode(init.body)
+        : typeof init?.body === 'string'
+          ? init.body
+          : '';
+      seenBodies[url] = JSON.parse(raw) as Record<string, unknown>;
+      return new Response(JSON.stringify({ id: 'resp_357', output: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const proxy = createProxy({
+      transform: { compress: true },
+      gzipUpstream: false,
+    });
+
+    const body = makeHistoryPayload('gpt-5.6-sol');
+
+    const codexRes = await proxy(new Request('http://127.0.0.1:47821/backend-api/codex/responses', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${CHATGPT_JWT}` },
+      body,
+    }));
+    expect(codexRes.status).toBe(200);
+
+    const apiRes = await proxy(new Request('http://127.0.0.1:47821/v1/responses', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer sk-proj-example' },
+      body,
+    }));
+    expect(apiRes.status).toBe(200);
+
+    const codexBody = seenBodies['https://chatgpt.com/backend-api/codex/responses'];
+    const apiBody = seenBodies['https://api.openai.com/v1/responses'];
+    expect(codexBody).toBeDefined();
+    expect(apiBody).toBeDefined();
+
+    // Both requests must actually compress (render images) so the endMarker/history paths ran.
+    expect(JSON.stringify(codexBody)).toContain('data:image/png;base64,');
+    expect(JSON.stringify(apiBody)).toContain('data:image/png;base64,');
+
+    // ChatGPT Codex must NOT receive prompt_cache_breakpoint anywhere; OpenAI API must keep it.
+    expect(collectBreakpoints(codexBody!)).toEqual([]);
+    expect(collectBreakpoints(apiBody!).length).toBeGreaterThanOrEqual(1);
+    expect(collectBreakpoints(apiBody!)[0]).toEqual({ mode: 'explicit' });
+  });
+
+  it('omits prompt_cache_breakpoint on /backend-api/codex/responses even with an explicit custom OPENAI_UPSTREAM', async () => {
+    process.env.PXPIPE_MODELS = 'gpt-5.6-sol,gpt-6-astra';
+    let seenBody: Record<string, unknown> | undefined;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const raw = init?.body instanceof Uint8Array
+        ? new TextDecoder().decode(init.body)
+        : typeof init?.body === 'string'
+          ? init.body
+          : '';
+      seenBody = JSON.parse(raw) as Record<string, unknown>;
+      return new Response(JSON.stringify({ id: 'resp_357_gw', output: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const proxy = createProxy({
+      openAIUpstream: 'https://codex-gateway.internal',
+      transform: { compress: true },
+      gzipUpstream: false,
+    });
+
+    const res = await proxy(new Request('http://127.0.0.1:47821/backend-api/codex/responses', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${CHATGPT_JWT}` },
+      body: makeHistoryPayload('gpt-6-astra'),
+    }));
+    expect(res.status).toBe(200);
+    expect(seenBody).toBeDefined();
+    expect(JSON.stringify(seenBody)).toContain('data:image/png;base64,');
+    expect(collectBreakpoints(seenBody!)).toEqual([]);
+  });
+
+  it('honors PXPIPE_GPT_PROFILES cacheBreakpoints override on transformOpenAIResponses', async () => {
+    const raw = new TextEncoder().encode(makeHistoryPayload('gpt-5.6-sol'));
+
+    delete process.env.PXPIPE_GPT_PROFILES;
+    const defaultOut = await transformOpenAIResponses(raw, { compress: true });
+    expect(defaultOut.info.compressed).toBe(true);
+    const defaultParsed = JSON.parse(new TextDecoder().decode(defaultOut.body)) as Record<string, unknown>;
+    expect(collectBreakpoints(defaultParsed).length).toBeGreaterThanOrEqual(1);
+
+    process.env.PXPIPE_GPT_PROFILES = JSON.stringify({
+      'gpt-5.6-sol': { cacheBreakpoints: false },
+    });
+    const disabledOut = await transformOpenAIResponses(raw, { compress: true });
+    expect(disabledOut.info.compressed).toBe(true);
+    const disabledParsed = JSON.parse(new TextDecoder().decode(disabledOut.body)) as Record<string, unknown>;
+    expect(collectBreakpoints(disabledParsed)).toEqual([]);
+
+    // Non-boolean value must be ignored and fall back to base profile default (true).
+    process.env.PXPIPE_GPT_PROFILES = JSON.stringify({
+      'gpt-5.6-sol': { cacheBreakpoints: 'nope' },
+    });
+    const invalidOut = await transformOpenAIResponses(raw, { compress: true });
+    expect(invalidOut.info.compressed).toBe(true);
+    const invalidParsed = JSON.parse(new TextDecoder().decode(invalidOut.body)) as Record<string, unknown>;
+    expect(collectBreakpoints(invalidParsed).length).toBeGreaterThanOrEqual(1);
+  });
+});

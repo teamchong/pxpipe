@@ -2807,10 +2807,21 @@ describe('proxy usage extraction', () => {
     expect(captured!.measurement?.textChars).toBe(8);
   });
 
-  it('extracts stop_reason from the SSE message_delta event', async () => {
+  it('extracts stop_reason and preserves input usage on an output-only message_delta', async () => {
     const sseBody =
       'event: message_start\n' +
-      'data: {"type":"message_start","message":{"id":"x","type":"message","role":"assistant","content":[],"usage":{"input_tokens":10,"output_tokens":1}}}\n\n' +
+      `data: ${JSON.stringify({
+        type: 'message_start',
+        message: {
+          id: 'x', type: 'message', role: 'assistant', content: [],
+          usage: {
+            input_tokens: 10,
+            cache_creation_input_tokens: 100,
+            cache_read_input_tokens: 900,
+            output_tokens: 1,
+          },
+        },
+      })}\n\n` +
       'event: content_block_delta\n' +
       'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n' +
       'event: message_delta\n' +
@@ -2845,8 +2856,12 @@ describe('proxy usage extraction', () => {
 
     expect(captured).toBeDefined();
     expect(captured!.stopReason).toBe('end_turn');
-    // message_delta output_tokens must win over message_start's placeholder 1.
-    expect(captured!.usage?.output_tokens).toBe(9);
+    expect(captured!.usage).toEqual({
+      input_tokens: 10,
+      cache_creation_input_tokens: 100,
+      cache_read_input_tokens: 900,
+      output_tokens: 9,
+    });
   });
 
   it('extracts stop_reason "refusal" from a non-stream JSON response', async () => {

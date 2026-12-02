@@ -683,6 +683,8 @@ export function renderRecentFragment(p: RecentPayload): string {
   // Server-side delta continues carry only the new turn: history lives
   // upstream as text, out of pxpipe's reach, and the rows stay out of savings.
   const isResponsesPath = (p: string): boolean => /(?:^|\/)responses(?:$|\?)/.test(p);
+  const isAntigravityInternalPath = (p: string): boolean =>
+    /(?:^|\/)v1internal:(?:generateContent|streamGenerateContent)(?:$|\?)/.test(p);
   const responsesThreaded = rows.filter(
     (e) => e.thread_continue && (e.reason === 'previous_response_id' || isResponsesPath(e.path)),
   ).length;
@@ -690,6 +692,7 @@ export function renderRecentFragment(p: RecentPayload): string {
     (e) => e.thread_continue && !(e.reason === 'previous_response_id' || isResponsesPath(e.path)),
   ).length;
   const unsupportedEncoding = rows.filter((e) => e.reason === 'unsupported_encoding').length;
+  const antigravityInternal = rows.filter((e) => isAntigravityInternalPath(e.path)).length;
   const warnings: string[] = [];
   if (claudeThreaded > 0) {
     warnings.push(
@@ -704,6 +707,11 @@ export function renderRecentFragment(p: RecentPayload): string {
   if (unsupportedEncoding > 0) {
     warnings.push(
       `<div class="models-warning">⚠ ${unsupportedEncoding} of the last ${rows.length} requests arrived with a <code>Content-Encoding</code> this runtime cannot decompress (for example <code>zstd</code> from Codex CLI ChatGPT auth on older Node or Workers), so they were forwarded untouched. Upgrade to Node &gt;= 22.15 for native zstd decompression, or set <code>enable_request_compression = false</code> under <code>[features]</code> in <code>~/.codex/config.toml</code>.</div>`,
+    );
+  }
+  if (antigravityInternal > 0) {
+    warnings.push(
+      `<div class="models-warning">⚠ ${antigravityInternal} of the last ${rows.length} requests routed through Google Antigravity / CloudCode PA (<code>/v1internal:*</code>). Rewriting request payloads on a consumer Antigravity subscription risks suspension under Section 6(b) of the <a href="https://antigravity.google/terms" target="_blank" rel="noopener noreferrer">Google Antigravity Terms of Service</a>. Use a pay-per-token Gemini API key (<code>generativelanguage.googleapis.com</code>) instead if you care about the subscription.</div>`,
     );
   }
   return (
@@ -1315,8 +1323,8 @@ export function renderPage(port: number, hostLabel = ''): string {
   <pre>pxpipe warp -- claude
 pxpipe warp -- codex
 pxpipe warp -- cursor-agent</pre>
+  <div class="models-warning">⚠ <strong>Antigravity (<code>pxpipe warp -- agy</code>) ToS warning:</strong> Do not use on a consumer Antigravity subscription you care about — locally rewriting <code>/v1internal:*</code> payloads risks Antigravity access suspension under Section 6(b) of the <a href="https://antigravity.google/terms" target="_blank" rel="noopener noreferrer">Google Antigravity Terms of Service</a>. Use a pay-per-token Gemini API key instead.</div>
   <p>Aliases work too (<code>pxpipe warp -- pp</code>), and <code>--route PATTERN=http://host:port</code> adds routes beyond the built-in Anthropic, OpenAI/ChatGPT Codex, and Google defaults (a PATTERN that names a port matches only that port, e.g. <code>--route '127.0.0.1:9090/v1/*=http://127.0.0.1:${port}'</code> warps an agent pointed at another local proxy). Without warp, point the agent at <code>ANTHROPIC_BASE_URL=http://127.0.0.1:${port}</code> yourself.</p>
-  <p>Pin instructions from inside the session — they get moved to the end of every request, where the model actually reads them:</p>
   <pre>@pxpipe pin be concise, no walls of text
 @pxpipe unpin 2
 @pxpipe unpin all</pre>

@@ -57,8 +57,7 @@ needed a nudge to match the requested one-line output format.
 
 ```bash
 npx pxpipe-proxy                                  # proxy on 127.0.0.1:47821
-pxpipe warp -- agy                                # Gemini 4 / Antigravity CLI (15/15 pure-image reader)
-pxpipe warp -- omp                                # omp / OpenCode / Claude Code (pxpipe warp -- claude)
+pxpipe warp -- claude                             # Claude Code (or: codex, omp, opencode)
 ```
 
 Dashboard at <http://127.0.0.1:47821/>: tokens saved, every text→image
@@ -70,15 +69,17 @@ are imaged.
 ### `pxpipe warp`
 
 ```bash
-pxpipe warp -- agy             # Antigravity CLI (Gemini 4 / 3.8 Flash via CloudCode PA)
-pxpipe warp -- omp             # omp (Anthropic Messages, OpenAI Responses, or Google CloudCode PA)
-pxpipe warp -- opencode        # OpenCode (or: claude, codex, cursor-agent, or any shell alias)
+pxpipe warp -- claude          # Claude Code
+pxpipe warp -- omp             # omp (Anthropic Messages, OpenAI Responses, or Gemini API key)
+pxpipe warp -- opencode        # OpenCode (or: codex, cursor-agent, or any shell alias)
 ```
 
-Zero base-URL overrides (`ANTHROPIC_BASE_URL` / `GEMINI_API_BASE` stay unset),
-so `agy` OAuth, Claude Code `/remote-control`, claude.ai connectors, and
-first-party gates keep working. Full instructions in the dashboard.
+> [!WARNING]
+> **Antigravity (`pxpipe warp -- agy`) ToS risk:** Do **not** use `pxpipe warp -- agy` on a consumer Google Antigravity subscription you care about. Even though `warp` runs the real `agy` binary rather than extracting OAuth tokens, it intercepts `daily-cloudcode-pa.googleapis.com/v1internal:*` locally and rewrites outbound request bodies (converting text/history into PNGs), which likely violates Section 6(b) of the [Google Antigravity Additional Terms of Service](https://antigravity.google/terms) ("modifying or bypassing the Antigravity runtime") and risks Antigravity access suspension. For Gemini 4 / 3.8 Flash compression without consumer-subscription risk, use a pay-per-token Gemini API key (`generativelanguage.googleapis.com`, e.g. via Google AI Studio, Vertex, or Cloudflare AI Gateway).
 
+Zero base-URL overrides (`ANTHROPIC_BASE_URL` / `GEMINI_API_BASE` stay unset),
+so Claude Code `/remote-control`, claude.ai connectors, and first-party gates
+keep working. Full instructions in the dashboard.
 Claude Code >= 2.1.281 keeps first-party conversations in a server-side Message
 Thread and sends only the new delta each turn, so pxpipe never sees the history
 and cannot image it. `warp` sets `CLAUDE_CODE_TETHER_LIVE=0` in the child to get
@@ -101,7 +102,7 @@ Built-in default routes divert:
 
 - `api.anthropic.com/v1/messages*` (Claude Code)
 - `api.openai.com/v1/responses` and `chatgpt.com/backend-api/codex/responses` (Codex CLI / OpenAI Responses)
-- `daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent*` and `:generateContent*` (`agy` / Antigravity CLI)
+- `daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent*` and `:generateContent*` (`agy` / Antigravity CLI — consumer subscription ToS risk; see warning above)
 - `generativelanguage.googleapis.com/v1beta/models/*:streamGenerateContent*` and `:generateContent*` (Gemini CLI / Google AI Studio)
 
 When `agy` or a Gemini client runs **Gemini 4** (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-4-argon`, `gemini-4-pro`, `gemini-4-flash`), pxpipe automatically selects `GEMINI_PROFILE`: 312-col Spleen 5×8, 96-page history cap, and a compact factsheet alongside a vision encoder that reads dense 5×8 pages at **15/15** verbatim hex and **100/100** arithmetic directly from pixels.

@@ -370,7 +370,12 @@ export function noteCacheOutcome(
   if (!rec) return; // never transformed under this key — nothing to attribute
   const alive = (cacheReadTokens ?? 0) > 0 || (cacheCreateTokens ?? 0) > 0;
   rec.lastCacheAlive = alive;
-  if (alive) rec.everCacheAlive = true;
+  if (alive) {
+    rec.everCacheAlive = true;
+    // A successful cache read/write supersedes an earlier concurrent 413/400
+    // size rejection on the same key so the next turn keeps the live prefix.
+    rec.cacheDead = false;
+  }
   scheduleSave();
 }
 
@@ -446,7 +451,13 @@ export function resetSessionState(): void {
 /** Test/telemetry seam: inspect a session without mutating its clock. */
 export function peekSessionState(
   sessionKey: string,
-): { lastSeenMs: number; freezeStep: number; cacheDead: boolean } | undefined {
+): {
+  lastSeenMs: number;
+  freezeStep: number;
+  cacheDead: boolean;
+  lastCacheAlive?: boolean;
+  everCacheAlive?: boolean;
+} | undefined {
   const rec = sessions.get(sessionKey);
   return rec ? { ...rec } : undefined;
 }

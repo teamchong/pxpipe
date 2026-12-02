@@ -2584,9 +2584,18 @@ let responseContentType: string | undefined;
             const retryRes = await fetchWithHeadersTimeout(bodyOut, outHeaders);
             outboundGzip = false;
             if (bodyOut instanceof Uint8Array) outboundWireBytes = bodyOut.byteLength;
-            // Only mark unsupported when removing gzip changed the outcome; a genuine
-            // 400 (bad model, context limit, rejected beta) fails the same way both times.
-            if (retryRes.status !== rejectedStatus) {
+            // Only mark unsupported when removing gzip actually resolved the
+            // rejection: a 2xx retry proves gzip broke a valid request, and a
+            // non-transient non-415 response after 415 proves Content-Encoding
+            // was what failed. A transient 429/5xx on retry must not poison the
+            // cache for a host that genuinely supports gzip.
+            const retrySucceeded = retryRes.status >= 200 && retryRes.status < 300;
+            const retryCleared415 =
+              rejectedStatus === 415 &&
+              retryRes.status !== 415 &&
+              retryRes.status !== 429 &&
+              retryRes.status < 500;
+            if (retrySucceeded || retryCleared415) {
               rememberGzipSupport(gzipKey, 'unsupported');
             }
             upstreamRes = retryRes;
@@ -2665,16 +2674,20 @@ let teed: Response;
       // re-cut the grid for density instead of preserving dead bytes.
       if (responseLeftNoCache(upstreamRes.status, errorBody)) {
         markCacheDead(info?.firstUserSha8);
+      } else if (upstreamRes.ok && usage) {
+        // Feed the provider's own cache accounting back into the session store. A
+        // read proves the prefix was live; a create proves one was just written.
+        // Either way the next turn must not re-cut the grid — which the wall clock
+        // alone could not tell, and got wrong on 2/3 of 5.5m+ pauses. Guard on
+        // `upstreamRes.ok && usage` so transient 529/503/429 responses and aborted
+        // streams (where `usage` is undefined) do not overwrite `lastCacheAlive`
+        // with `false` and force an unnecessary cold repack on the next turn.
+        noteCacheOutcome(
+          info?.firstUserSha8,
+          usage.cache_read_input_tokens,
+          usage.cache_creation_input_tokens,
+        );
       }
-      // Feed the provider's own cache accounting back into the session store. A
-      // read proves the prefix was live; a create proves one was just written.
-      // Either way the next turn must not re-cut the grid — which the wall clock
-      // alone could not tell, and got wrong on most gaps that mattered.
-      noteCacheOutcome(
-        info?.firstUserSha8,
-        usage?.cache_read_input_tokens,
-        usage?.cache_creation_input_tokens,
-      );
       fire(
         upstreamRes.status,
         info,

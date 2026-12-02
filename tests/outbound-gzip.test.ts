@@ -358,7 +358,138 @@ describe('createProxy automatic outbound gzip', () => {
     expect(r3.status).toBe(400);
     expect(seenEncodings).toEqual(['gzip', null, 'gzip', 'gzip']);
   });
+  it('does not poison gzip capability cache when a 400 retry hits a transient 503/429', async () => {
+    const seenEncodings: Array<string | null> = [];
+    let attempt = 0;
+    globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().includes('count_tokens')) {
+        return new Response(JSON.stringify({ input_tokens: 100 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      seenEncodings.push(new Headers(init?.headers).get('content-encoding'));
+      attempt++;
+      if (attempt === 1) {
+        // Genuine 400 on first gzipped request before host is known supported
+        return new Response(JSON.stringify({ error: 'bad_model' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (attempt === 2) {
+        // Uncompressed retry hits a transient 503 (or 529/429)
+        return new Response(JSON.stringify({ error: 'overloaded' }), {
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return okAnthropicResponse();
+    };
 
+    const proxy = createProxy({
+      upstream: 'https://transient-retry-gateway.example.com',
+      transform: { compress: false },
+    });
+
+    const r1 = await proxy(
+      new Request('http://127.0.0.1:47821/v1/messages', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': 'sk-test' },
+        body: makeLargeAnthropicBody('bad-then-503'),
+      }),
+    );
+    expect(r1.status).toBe(503);
+
+    // Next request must STILL attempt gzip (host was never proven unsupported).
+    const r2 = await proxy(
+      new Request('http://127.0.0.1:47821/v1/messages', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': 'sk-test' },
+        body: makeLargeAnthropicBody('ok-after-503'),
+      }),
+    );
+    expect(r2.status).toBe(200);
+    expect(seenEncodings).toEqual(['gzip', null, 'gzip']);
+  });
+
+  it('does not poison gzip capability cache when a 415 retry hits a transient 429/503, but does on 400', async () => {
+    const seenEncodings: Array<string | null> = [];
+    let attempt = 0;
+    globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input.toString().includes('count_tokens')) {
+        return new Response(JSON.stringify({ input_tokens: 100 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      seenEncodings.push(new Headers(init?.headers).get('content-encoding'));
+      attempt++;
+      if (attempt === 1) {
+        return new Response(JSON.stringify({ error: 'unsupported encoding' }), {
+          status: 415,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (attempt === 2) {
+        // Transient 429 on retry: still inconclusive
+        return new Response(JSON.stringify({ error: 'rate limited' }), {
+          status: 429,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (attempt === 3) {
+        return new Response(JSON.stringify({ error: 'unsupported encoding' }), {
+          status: 415,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (attempt === 4) {
+        // Non-transient 400 after 415 proves Content-Encoding was rejected
+        return new Response(JSON.stringify({ error: 'bad request' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return okAnthropicResponse();
+    };
+
+    const proxy = createProxy({
+      upstream: 'https://strict-415-gateway.example.com',
+      transform: { compress: false },
+    });
+
+    const r1 = await proxy(
+      new Request('http://127.0.0.1:47821/v1/messages', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': 'sk-test' },
+        body: makeLargeAnthropicBody('415-then-429'),
+      }),
+    );
+    expect(r1.status).toBe(429);
+
+    // 415 -> 429 did not cache unsupported, so turn 2 still probes gzip;
+    // then 415 -> 400 proves 415 was real and caches unsupported.
+    const r2 = await proxy(
+      new Request('http://127.0.0.1:47821/v1/messages', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': 'sk-test' },
+        body: makeLargeAnthropicBody('415-then-400'),
+      }),
+    );
+    expect(r2.status).toBe(400);
+
+    // Turn 3 skips gzip outright because turn 2 cached unsupported.
+    const r3 = await proxy(
+      new Request('http://127.0.0.1:47821/v1/messages', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': 'sk-test' },
+        body: makeLargeAnthropicBody('plain-after-415-400'),
+      }),
+    );
+    expect(r3.status).toBe(200);
+    expect(seenEncodings).toEqual(['gzip', null, 'gzip', null, null]);
+  });
   it('skips gzip for loopback upstreams and when gzipUpstream is false (Workers)', async () => {
     const seenEncodings: Array<string | null> = [];
     globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {

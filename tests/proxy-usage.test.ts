@@ -1,6 +1,7 @@
 import { gunzipSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, it, expect } from 'vitest';
 import { createProxy, type ProxyEvent } from '../src/core/proxy.js';
+import { noteHistoryRequest, peekSessionState, resetSessionState } from '../src/core/session-state.js';
 
 // Pin the model scope so these proxy-contract tests stay independent of the developer shell.
 let ambientPxpipeModels: string | undefined;
@@ -3101,6 +3102,86 @@ describe('proxy usage extraction', () => {
       expect(duplicateEvent?.usage).toBeUndefined();
     } finally {
       restore();
+    }
+  });
+
+  it('does not poison session cache liveness on transient 529/503 responses', async () => {
+    resetSessionState();
+    let call = 0;
+    const restore = mockUpstream(async (req) => {
+      if (req.url.includes('/count_tokens')) {
+        return new Response(JSON.stringify({ input_tokens: 100 }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      call++;
+      if (call === 1) {
+        return new Response(JSON.stringify({
+          id: 'msg_1',
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'text', text: 'ok' }],
+          usage: { input_tokens: 100, output_tokens: 5, cache_creation_input_tokens: 40_000, cache_read_input_tokens: 0 },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (call === 2) {
+        return new Response(JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }), {
+          status: 529,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'Service unavailable' } }), {
+        status: 503,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+    let nextEvent = Promise.withResolvers<ProxyEvent>();
+    const proxy = createProxy({
+      upstream: 'http://mock',
+      transform: { compress: true },
+      onRequest: (event) => {
+        nextEvent.resolve(event);
+      },
+    });
+    const sys = 'You are a helpful coding assistant. '.repeat(2_000);
+    const makeReq = (turn: string) => new Request('http://localhost/v1/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': 'sk-test' },
+      body: JSON.stringify({
+        model: 'claude-fable-5',
+        system: [{ type: 'text', text: sys, cache_control: { type: 'ephemeral' } }],
+        messages: [
+          { role: 'user', content: 'unique-anchor-529-liveness-test' },
+          { role: 'assistant', content: 'ack' },
+          { role: 'user', content: turn },
+        ],
+      }),
+    });
+    try {
+      const r1 = await proxy(makeReq('turn 1'));
+      expect(r1.status).toBe(200);
+      await r1.text();
+      const ev1 = await nextEvent.promise;
+      const sessionKey = ev1.info?.firstUserSha8;
+      expect(sessionKey).toBeDefined();
+      expect(peekSessionState(sessionKey!)?.lastCacheAlive).toBe(true);
+
+      nextEvent = Promise.withResolvers<ProxyEvent>();
+      const r2 = await proxy(makeReq('turn 2'));
+      expect(r2.status).toBe(529);
+      await r2.text();
+      await nextEvent.promise;
+      expect(peekSessionState(sessionKey!)?.lastCacheAlive).toBe(true);
+      expect(peekSessionState(sessionKey!)?.cacheDead).toBe(false);
+
+      nextEvent = Promise.withResolvers<ProxyEvent>();
+      const r3 = await proxy(makeReq('turn 3'));
+      expect(r3.status).toBe(503);
+      await r3.text();
+      await nextEvent.promise;
+      expect(peekSessionState(sessionKey!)?.lastCacheAlive).toBe(true);
+      expect(noteHistoryRequest(sessionKey!).cold).toBe(false);
+    } finally {
+      restore();
+      resetSessionState();
     }
   });
 });

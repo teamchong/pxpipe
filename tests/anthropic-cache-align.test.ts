@@ -133,6 +133,36 @@ describe('Anthropic cache contract — our agreed model (EXPECTED FAIL today)', 
     // image set has a boundary at that mark.
     expect(countCacheControlMarkers(out)).toBe(inMarks);
   });
+
+  it('ALIGN: carry-over relocation does not clobber a caller cache_control placed on the carryOverEnd chunk', async () => {
+    // convo(25) with protectedPrefix=1 and freezeChunk=10 collapses [1..21) into
+    // chunks [1..11) and [11..21), so carryOverEnd = 11 (message index 10).
+    const msgs = convo(25);
+    const targetMsg = msgs[10]!;
+    targetMsg.content = [
+      { type: 'text', text: String(targetMsg.content), cache_control: { type: 'ephemeral', ttl: '1h' } },
+    ];
+    const body = enc({
+      model: 'claude-3-5-sonnet',
+      system: [{ type: 'text', text: big(80_000), cache_control: { type: 'ephemeral' } }],
+      messages: msgs,
+    });
+    const inMarks = countCacheControlMarkers(body); // 2: 5m slab + 1h mid-history
+    const { body: out } = await transformRequest(body);
+    // Marker count must be conserved (both slab and carry-over history stay marked)
+    // and the caller's 1h TTL on the mid-history chunk must not be overwritten.
+    expect(countCacheControlMarkers(out)).toBe(inMarks);
+    const req = dec(out) as { messages?: Array<{ content?: unknown }> };
+    const allMarks: unknown[] = [];
+    for (const m of req.messages ?? []) {
+      if (!Array.isArray(m.content)) continue;
+      for (const b of m.content as Array<{ cache_control?: unknown }>) {
+        if (b?.cache_control) allMarks.push(b.cache_control);
+      }
+    }
+    expect(allMarks).toContainEqual({ type: 'ephemeral', ttl: '1h' });
+    expect(allMarks).toContainEqual({ type: 'ephemeral' });
+  });
 });
 
 describe('Anthropic cache contract — gate never produces negative savings', () => {

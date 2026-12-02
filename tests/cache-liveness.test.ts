@@ -175,5 +175,27 @@ describe('cold detection uses the provider\'s accounting, not the wall clock', (
     turn(T0 + MIN, 0, 0);      // provider says: nothing cached anymore
     expect(noteHistoryRequest(KEY, T0 + 2 * MIN).cold).toBe(true);
   });
-});
 
+  it('clears cacheDead when a concurrent response confirms the cache is alive', () => {
+    // Turn 1 establishes a warm session.
+    turn(T0, 100_000, 0);
+    // Two requests start concurrently: r1 fails with 413 (markCacheDead),
+    // then r2 finishes with a cache read/write. The fresh cache from r2 must
+    // supersede the stale cacheDead flag so the next turn stays warm.
+    noteHistoryRequest(KEY, T0 + MIN);
+    noteHistoryRequest(KEY, T0 + MIN + 100);
+    markCacheDead(KEY);
+    expect(peekSessionState(KEY)?.cacheDead).toBe(true);
+    noteCacheOutcome(KEY, 0, 50_000);
+    expect(peekSessionState(KEY)?.cacheDead).toBe(false);
+    expect(noteHistoryRequest(KEY, T0 + 2 * MIN).cold).toBe(false);
+  });
+
+  it('keeps cacheDead when noteCacheOutcome reports zero cache activity', () => {
+    turn(T0, 100_000, 0);
+    markCacheDead(KEY);
+    noteCacheOutcome(KEY, 0, 0);
+    expect(peekSessionState(KEY)?.cacheDead).toBe(true);
+    expect(noteHistoryRequest(KEY, T0 + MIN).cold).toBe(true);
+  });
+});

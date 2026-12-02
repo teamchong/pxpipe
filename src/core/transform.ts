@@ -1264,7 +1264,10 @@ function relocateAnchorToHistoryImage(messages: Message[] | undefined, anchorOrd
         : imgsInMsg[imgsInMsg.length - 1];
     break;
   }
-  if (!historyImg) return;
+  // If the carry-over image already carries a caller mid-history marker,
+  // keep both markers intact (slab + history) instead of clobbering the
+  // caller's marker (and any 1h TTL) and silently dropping the slab breakpoint.
+  if (!historyImg || historyImg.cache_control !== undefined) return;
 
   // The slab anchor is the marked image BEFORE the '[End of rendered context.]'
   // boundary in the slab-bearing message. Reminder/tool images sit after that

@@ -778,8 +778,8 @@ function processSseEvent(
   const eventType = typeof obj.type === 'string' ? obj.type : event;
 
   // OpenAI chunks have no `event:` line; usage only present when stream_options.include_usage is set.
-  const openAIUsage = normalizeUsage((obj as { usage?: unknown }).usage);
-  if (openAIUsage) state.usage = openAIUsage;
+  const topLevelUsage = normalizeUsage(obj.usage);
+  if (topLevelUsage && eventType !== 'message_delta') state.usage = topLevelUsage;
   // OpenAI Responses API streams usage nested under `response` on the terminal
   // terminal Responses event — not at the top level.
   if (
@@ -869,22 +869,8 @@ function processSseEvent(
     // Anthropic ships the final stop_reason here ("end_turn", "refusal", …).
     const d = obj.delta as { stop_reason?: unknown } | undefined;
     if (typeof d?.stop_reason === 'string') state.stopReason = d.stop_reason;
-    // Authoritative final output_tokens; merge over message_start (which ships output_tokens: 1).
-    const u = obj.usage as Partial<Usage> | undefined;
-    if (u) {
-      if (!state.usage) state.usage = {} as Usage;
-      const cur = state.usage;
-      if (typeof u.output_tokens === 'number') cur.output_tokens = u.output_tokens;
-      if (typeof u.input_tokens === 'number' && cur.input_tokens === undefined) {
-        cur.input_tokens = u.input_tokens;
-      }
-      if (typeof u.cache_creation_input_tokens === 'number') {
-        cur.cache_creation_input_tokens = u.cache_creation_input_tokens;
-      }
-      if (typeof u.cache_read_input_tokens === 'number') {
-        cur.cache_read_input_tokens = u.cache_read_input_tokens;
-      }
-    }
+    // The final delta may carry only output_tokens; retain usage from message_start.
+    if (topLevelUsage) state.usage = { ...state.usage, ...topLevelUsage };
   }
 }
 

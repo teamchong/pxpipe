@@ -107,6 +107,10 @@ export interface HistoryCollapseOptions {
    *  re-render re-keys the whole history. Rounded UP to a power-of-two multiple of
    *  `freezeChunk` so chunk boundaries stay a subset of the base grid. Default 0. */
   minFreezeStep: number;
+  /** Treat each closed assistant-tool/user-result pair as its own tool round.
+   *  Safe only for clients that send a parallel batch as one assistant message
+   *  (Claude Code). See {@link findClosedPrefixBoundary}. Default false. */
+  separateAdjacentToolPairs: boolean;
 }
 
 /** Images Anthropic accepts per request. Exceeding it fails the WHOLE request with
@@ -179,6 +183,7 @@ export const HISTORY_DEFAULTS: HistoryCollapseOptions = {
   imageBudget: ANTHROPIC_HISTORY_IMAGE_BUDGET,
   packFill: false,
   minFreezeStep: 0,
+  separateAdjacentToolPairs: false,
 };
 
 /** Per-request telemetry surfaced back to TransformInfo. */
@@ -239,16 +244,35 @@ export interface HistoryCollapseInfo {
  * assistant-tool/user-result pairs are treated as one tool round: some Anthropic
  * clients serialize a parallel batch that way, so the apparently-closed gap
  * between two pairs is not a safe collapse boundary.
+ *
+ * Pass `separateAdjacentToolPairs = true` for clients known to send a parallel
+ * batch as ONE assistant message (Claude Code). Each closed pair is then a valid
+ * boundary on its own; otherwise a pure tool loop with no text-only assistant
+ * turn never closes and the history can never collapse.
  */
 export function findClosedPrefixBoundary(
   messages: Message[],
   cutoffExclusive: number,
+  separateAdjacentToolPairs = false,
 ): number {
   if (cutoffExclusive <= 0) return -1;
   const openSet = new Set<string>();
   let lastClosed = -1;
   let inToolRound = false;
   const limit = Math.min(cutoffExclusive, messages.length);
+  // A prefix ending on an assistant tool_use message always leaves that call's
+  // tool_result live, which upstream rejects with 400. openSet alone cannot
+  // catch it when the tool_use id is not a string (it never enters openSet), so
+  // every array-content boundary assignment goes through this guard, in both
+  // modes. String-content messages cannot carry tool_use and assign directly.
+  const closeAt = (j: number): void => {
+    const m = messages[j];
+    const opensToolUse =
+      m?.role === 'assistant' &&
+      Array.isArray(m.content) &&
+      m.content.some((blk) => !!blk && (blk as ToolUseBlock).type === 'tool_use');
+    if (!opensToolUse) lastClosed = j;
+  };
   for (let i = 0; i < limit; i++) {
     const msg = messages[i]!;
 
@@ -265,7 +289,7 @@ export function findClosedPrefixBoundary(
     // B-call/B-result. Do not expose the gap between those adjacent pairs as a
     // collapse boundary.
     if (inToolRound && openSet.size === 0 && assistantToolUses.length === 0) {
-      lastClosed = i - 1;
+      closeAt(i - 1);
       inToolRound = false;
     }
 
@@ -274,7 +298,7 @@ export function findClosedPrefixBoundary(
       continue;
     }
     if (msg.role === 'assistant') {
-      if (assistantToolUses.length > 0) inToolRound = true;
+      if (assistantToolUses.length > 0 && !separateAdjacentToolPairs) inToolRound = true;
       for (const blk of assistantToolUses) {
         const id = blk.id;
         if (typeof id === 'string') openSet.add(id);
@@ -287,7 +311,7 @@ export function findClosedPrefixBoundary(
         }
       }
     }
-    if (openSet.size === 0 && !inToolRound) lastClosed = i;
+    if (openSet.size === 0 && !inToolRound) closeAt(i);
   }
 
   // The end of a closed round is safe only if the actual next message does not
@@ -301,7 +325,7 @@ export function findClosedPrefixBoundary(
       next.content.some(
         (blk) => !!blk && (blk as ToolUseBlock).type === 'tool_use',
       );
-    if (!nextContinuesRound) lastClosed = limit - 1;
+    if (!nextContinuesRound) closeAt(limit - 1);
   }
   return lastClosed;
 }
@@ -767,12 +791,24 @@ function latestCollapsedUserPointer(
   //    preview and it is NOT imaged — the pointer is the ONLY carrier, so the typed
   //    text goes verbatim (capped with head+tail elision). It lives in the synthetic
   //    message after the slab anchor, so cache stability is unaffected.
+  // A pure tool loop (Claude Code subagent) leaves only tool_use/tool_result
+  // behind the cutoff, so no live text can ask to "continue" a previous turn.
+  // The collapsed task prompt is then the live task: carry it verbatim.
+  // An empty tail is not that shape (real requests always end on a live turn).
+  let liveHasTypedUserText = upToExclusive >= messages.length;
+  for (let j = upToExclusive; j < messages.length; j++) {
+    const live = messages[j]!;
+    if (live.role === 'user' && typedUserText(live.content)) {
+      liveHasTypedUserText = true;
+      break;
+    }
+  }
   for (let i = upToExclusive - 1; i >= 0; i--) {
     const m = messages[i]!;
     if (m.role !== 'user') continue;
     const typed = typedUserText(m.content);
     if (!typed) continue;
-    if (i >= protectedPrefix) {
+    if (i >= protectedPrefix && liveHasTypedUserText) {
       const preview = compactPreview(typed);
       return {
         type: 'text',
@@ -782,7 +818,7 @@ function latestCollapsedUserPointer(
     const carried = verbatimTaskText(typed);
     return {
       type: 'text',
-      text: `[Most recent collapsed user turn, carried verbatim because it appears nowhere else in full: <user t="${i}">${carried}</user>. This is still prior context; but if no later turn supersedes it, it is the task the live turn continues — follow its exact instructions, including any requested output format.]`,
+      text: `[Most recent collapsed user turn, carried verbatim because no later user-typed text or full copy supersedes it: <user t="${i}">${carried}</user>. This is still prior context; but if no later turn supersedes it, it is the task the live turn continues — follow its exact instructions, including any requested output format.]`,
     };
   }
   return undefined;
@@ -833,7 +869,7 @@ export async function collapseHistory(
           ),
         )
       : rawCutoff;
-  const boundary = findClosedPrefixBoundary(messages, cutoff);
+  const boundary = findClosedPrefixBoundary(messages, cutoff, o.separateAdjacentToolPairs);
   if (boundary < 0) {
     info.reason = 'no_closed_prefix';
     return { messages, info };
@@ -920,7 +956,8 @@ export async function collapseHistory(
         cursor--;
         continue;
       }
-      const candidate = findClosedPrefixBoundary(messages, cursor) + 1;
+      const candidate =
+        findClosedPrefixBoundary(messages, cursor, o.separateAdjacentToolPairs) + 1;
       if (candidate < minLen) break;
       if (candidate === cursor || fits(candidate)) {
         trimmedLen = candidate;

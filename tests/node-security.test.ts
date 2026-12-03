@@ -46,11 +46,15 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-async function startNode(extraEnv: Record<string, string> = {}): Promise<{
+async function startNode(
+  extraEnv: Record<string, string> = {},
+  countTokens = 100,
+): Promise<{
   base: string;
   eventsFile: string;
   configFile: string;
   upstreamBodies: string[];
+  readOutput: () => string;
 }> {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pxpipe-node-security-'));
   const port = await freePort();
@@ -65,7 +69,7 @@ async function startNode(extraEnv: Record<string, string> = {}): Promise<{
       }
       res.setHeader('content-type', 'application/json');
       if (req.url?.endsWith('/count_tokens')) {
-        res.end(JSON.stringify({ input_tokens: 100 }));
+        res.end(JSON.stringify({ input_tokens: countTokens }));
         return;
       }
       res.end(JSON.stringify({
@@ -119,7 +123,13 @@ async function startNode(extraEnv: Record<string, string> = {}): Promise<{
     };
     poll();
   });
-  return { base: `http://127.0.0.1:${port}`, eventsFile, configFile, upstreamBodies };
+  return {
+    base: `http://127.0.0.1:${port}`,
+    eventsFile,
+    configFile,
+    upstreamBodies,
+    readOutput: () => output.join(''),
+  };
 }
 
 describe('Node dashboard security', () => {
@@ -311,5 +321,69 @@ describe('Node dashboard security', () => {
     });
     expect(followUp.status).toBe(200);
     expect(upstreamBodies).toHaveLength(1);
+  });
+});
+
+describe('Node PXPIPE_TRUST_ADJACENT_TOOL_ROUNDS', () => {
+  /** Claude Code subagent shape: an anchor prompt, then only tool_use/tool_result rounds. */
+  function pureToolLoopBody(turns: number): string {
+    const messages: Array<{ role: string; content: unknown }> = [
+      { role: 'user', content: 'SESSION ANCHOR: review this diff' },
+    ];
+    for (let i = 0; i < turns; i++) {
+      messages.push({ role: 'assistant', content: [{ type: 'tool_use', id: `t${i}`, name: 'Read', input: { n: i } }] });
+      messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: `t${i}`, content: `file ${i}: ` + 'x'.repeat(3500) }] });
+    }
+    return JSON.stringify({ model: 'claude-fable-5', max_tokens: 16, messages });
+  }
+
+  async function forwardedMessageCount(
+    extraEnv: Record<string, string>,
+    userAgent = 'claude-cli/2.1.316 (external, cli)',
+    xApp: string | undefined = 'cli',
+  ): Promise<number> {
+    const { base, upstreamBodies } = await startNode(extraEnv, 200_000);
+    const response = await fetch(`${base}/v1/messages`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'user-agent': userAgent,
+        ...(xApp ? { 'x-app': xApp } : {}),
+      },
+      body: pureToolLoopBody(60),
+    });
+    expect(response.status).toBe(200);
+    expect(upstreamBodies).toHaveLength(1);
+    return (JSON.parse(upstreamBodies[0]!) as { messages: unknown[] }).messages.length;
+  }
+
+  it('"0" keeps Claude Code pure tool loops uncollapsed, overriding client-header detection', async () => {
+    expect(await forwardedMessageCount({ PXPIPE_TRUST_ADJACENT_TOOL_ROUNDS: '0' })).toBe(121);
+  });
+
+  it('collapses the same loop when unset (client-header detection)', async () => {
+    expect(await forwardedMessageCount({})).toBeLessThan(121);
+  });
+
+  it('"1" forces collapse for a client that is not detected as Claude Code', async () => {
+    const plain = await forwardedMessageCount({}, 'curl/8.0', undefined);
+    expect(plain).toBe(121);
+    const forced = await forwardedMessageCount({ PXPIPE_TRUST_ADJACENT_TOOL_ROUNDS: '1' }, 'curl/8.0', undefined);
+    expect(forced).toBeLessThan(121);
+  });
+
+  it('warns on an unrecognized value and falls back to client-header detection', async () => {
+    const { base, upstreamBodies, readOutput } = await startNode(
+      { PXPIPE_TRUST_ADJACENT_TOOL_ROUNDS: 'maybe' },
+      200_000,
+    );
+    const response = await fetch(`${base}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'user-agent': 'claude-cli/2.1.316 (external, cli)', 'x-app': 'cli' },
+      body: pureToolLoopBody(60),
+    });
+    expect(response.status).toBe(200);
+    expect((JSON.parse(upstreamBodies[0]!) as { messages: unknown[] }).messages.length).toBeLessThan(121);
+    expect(readOutput()).toContain('PXPIPE_TRUST_ADJACENT_TOOL_ROUNDS="maybe" not recognized');
   });
 });

@@ -121,6 +121,12 @@ export interface TransformOptions {
    *  penalty `priorWarmTokens × (CC − CR)` to the image side so the gate accounts
    *  for invalidating a warm text cache. Default 0 (cold-start). ≤0 clamped to 0. */
   priorWarmTokens?: number;
+  /** History collapse: treat each closed tool call/result pair as its own round.
+   *  The proxy sets this for Claude Code (`claude-cli/` UA + `x-app: cli`), which sends a
+   *  parallel batch as one assistant message; PXPIPE_TRUST_ADJACENT_TOOL_ROUNDS
+   *  overrides. Leave false for clients that serialize a batch as adjacent
+   *  call/result pairs (OpenCode). Default false. */
+  separateAdjacentToolPairs?: boolean;
   /** Symmetric counterpart: tokens the image path would have cache-hit on. Adds the
    *  same burn formula to the TEXT side, preventing the gate from flipping out of
    *  image mode when the image prefix is already warm. Default 0. ≤0 clamped to 0. */
@@ -165,6 +171,7 @@ const DEFAULTS: Omit<Required<TransformOptions>, 'cacheBreakpoints'> = {
   charsPerToken: 4,
   historyAmortizationHorizon: 1,
   priorWarmTokens: 0,
+  separateAdjacentToolPairs: false,
   priorWarmImageTokens: 0,
   reflow: true,
   keepSharp: () => false,
@@ -772,6 +779,9 @@ export interface TransformInfo {
   /** The collapse re-cut the grid for page fill instead of cache freeze — only set when
    *  the session's upstream cache was provably dead (idle past TTL, or after a reject). */
   historyPackFill?: boolean;
+  /** History collapse ran with separateAdjacentToolPairs (each closed tool pair is a
+   *  boundary). Lets a 400 regression be tied to the client-shape decision. */
+  historySplitAdjacentPairs?: boolean;
   /** The image budget could not hold the whole closed prefix; the tail stayed live text. */
   historyBudgetTrimmed?: boolean;
   /** sha8 of the ACTUAL cacheable prefix sent this turn (tools + system +
@@ -2402,6 +2412,7 @@ async function runHistoryCollapseAndFinalize(
         style: historyGeometry.style,
         maxHeightPx: historyGeometry.maxHeightPx,
         pageChars: historyGeometry.maxChars,
+        separateAdjacentToolPairs: o.separateAdjacentToolPairs,
         imageBudget: tuning.imageBudget,
         wireHeadroom: tuning.wireHeadroom,
         packFill: tuning.packFill,
@@ -2421,6 +2432,12 @@ async function runHistoryCollapseAndFinalize(
     const postCollapseByteHeadroom =
       rawImageByteHeadroom(info, o.maxImageBytes) +
       (histInfo.collapsedNativeImageBytes ?? 0);
+    // Flag only requests where split mode was on AND history actually collapsed.
+    // This is "split mode was in effect for a collapsed request", not a proof
+    // that the boundary differs from what non-split mode would have chosen.
+    if (o.separateAdjacentToolPairs && histInfo.collapsedTurns > 0) {
+      info.historySplitAdjacentPairs = true;
+    }
     if (
       histInfo.collapsedTurns > 0 &&
       histInfo.collapsedImages > postCollapseHardCountHeadroom
@@ -3052,6 +3069,7 @@ export async function transformRequest(
         style: historyGeometry.style,
         maxHeightPx: historyGeometry.maxHeightPx,
         pageChars: historyGeometry.maxChars,
+        separateAdjacentToolPairs: o.separateAdjacentToolPairs,
         imageBudget: tuning.imageBudget,
         wireHeadroom: tuning.wireHeadroom,
         packFill: tuning.packFill,
@@ -3071,6 +3089,12 @@ export async function transformRequest(
     const postCollapseByteHeadroom =
       rawImageByteHeadroom(info, o.maxImageBytes) +
       (histInfo.collapsedNativeImageBytes ?? 0);
+    // Flag only requests where split mode was on AND history actually collapsed.
+    // This is "split mode was in effect for a collapsed request", not a proof
+    // that the boundary differs from what non-split mode would have chosen.
+    if (o.separateAdjacentToolPairs && histInfo.collapsedTurns > 0) {
+      info.historySplitAdjacentPairs = true;
+    }
     if (
       histInfo.collapsedTurns > 0 &&
       histInfo.collapsedImages > postCollapseHardCountHeadroom

@@ -35,6 +35,7 @@
  */
 
 import type { ContentBlock, ImageBlock, Message, SystemField, TextBlock } from './types.js';
+import { safeSlice } from './text-safe.js';
 
 /** One pin line. Longer than this is a document, not an instruction. */
 const PIN_MAX_CHARS = 300;
@@ -173,7 +174,7 @@ function applyPinLine(
   // severed rule reads to the model as a whole one — "do X unless Y" becomes
   // "do X" — while the user's own transcript still shows the full text.
   const text = raw.length > PIN_MAX_CHARS
-    ? `${raw.slice(0, PIN_MAX_CHARS)}… [pxpipe: pin truncated]`
+    ? `${safeSlice(raw, 0, PIN_MAX_CHARS)}… [pxpipe: pin truncated]`
     : raw;
   if (source === 'file') {
     // A file is a document, not a list of instructions. Its blank lines and

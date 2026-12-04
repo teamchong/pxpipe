@@ -16,6 +16,7 @@ import type { RenderedImage } from './render.js';
 import { DENSE_CONTENT_CHARS_PER_IMAGE, DENSE_CONTENT_COLS, maxCharsPerImage, DENSE_RENDER_STYLE, MAX_HEIGHT_PX, neutralizeSentinel, reflow, renderTextToPngsWithCharLimit, roleSlotSegment, SLOT_MARK_ASSISTANT, SLOT_MARK_USER, type RenderStyle } from './render.js';
 import { factSheetTextCached } from './factsheet.js';
 import { bytesToBase64 } from './png.js';
+import { safeSlice } from './text-safe.js';
 
 /**
  * Banner text blocks that bracket the collapsed-history image(s) in the synthetic
@@ -459,7 +460,7 @@ export function messagesToHistorySegments(
 export function compactPreview(text: string): string {
   const compact = text.replace(/\s+/g, ' ').trim();
   if (compact.length <= LATEST_COLLAPSED_USER_PREVIEW_CHARS) return compact;
-  return compact.slice(0, LATEST_COLLAPSED_USER_PREVIEW_CHARS).trimEnd() + '...';
+  return safeSlice(compact, 0, LATEST_COLLAPSED_USER_PREVIEW_CHARS).trimEnd() + '...';
 }
 
 // User-typed words must never survive ONLY as a truncated preview (#7: the EC demo's
@@ -476,9 +477,9 @@ export function verbatimTaskText(text: string): string {
   if (t.length <= LATEST_COLLAPSED_USER_VERBATIM_CHARS) return t;
   const elided = t.length - VERBATIM_HEAD_CHARS - VERBATIM_TAIL_CHARS;
   return (
-    t.slice(0, VERBATIM_HEAD_CHARS) +
+    safeSlice(t, 0, VERBATIM_HEAD_CHARS) +
     `\n[… middle elided (${elided} chars) …]\n` +
-    t.slice(t.length - VERBATIM_TAIL_CHARS)
+    safeSlice(t, t.length - VERBATIM_TAIL_CHARS)
   );
 }
 

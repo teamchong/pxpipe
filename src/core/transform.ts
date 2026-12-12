@@ -61,6 +61,7 @@ import { CACHE_CREATE_RATE, CACHE_READ_RATE } from './baseline.js';
 import { visionTokens, type VisionPricing } from './vision-cost.js';
 import { CLAUDE_PROFILE } from './claude-model-profiles.js';
 import { resolveGptProfile } from './gpt-model-profiles.js';
+import { stringifyWellFormed } from './text-safe.js';
 
 /** Per-block descriptor passed to `TransformOptions.keepSharp`. */
 export interface KeepSharpBlock {
@@ -2491,7 +2492,7 @@ async function runHistoryCollapseAndFinalize(
   // measures 92 rendered and 92 on the wire.
   info.wireImages = countNativeImages(req.messages);
   if (nearByteLimit(info, o.maxImageBytes)) info.imageBytesNearLimit = true;
-  const outBody = new TextEncoder().encode(JSON.stringify(req));
+  const outBody = new TextEncoder().encode(stringifyWellFormed(req));
   return { body: outBody, info, changed: collapsedFlag || toolResultsImaged };
 }
 
@@ -3197,7 +3198,7 @@ export async function transformRequest(
   // Ground truth for the main path too — see the note at the other call site.
   info.wireImages = countNativeImages(req.messages);
   if (nearByteLimit(info, o.maxImageBytes)) info.imageBytesNearLimit = true;
-  const outBody = new TextEncoder().encode(JSON.stringify(req));
+  const outBody = new TextEncoder().encode(stringifyWellFormed(req));
   return { body: outBody, info };
 }
 

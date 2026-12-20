@@ -206,13 +206,14 @@ export async function callGeminiRequest({
     ? `${origin}/v1beta/models/${cleanModel}:generateContent`
     : `${origin}/google-ai-studio/v1beta/models/${cleanModel}:generateContent`;
   // Google generateContent counts hidden thoughtsTokenCount inside maxOutputTokens;
-  // give Gemini 4 reasoning models enough headroom so long thoughts do not clip answers.
-  const effectiveMaxTokens = /^gemini-4/i.test(cleanModel)
+  // give Gemini 4 / Helium reasoning models enough headroom so long thoughts do not clip answers.
+  const isReasoningGemini = /^gemini-(?:4|helium)/i.test(cleanModel);
+  const effectiveMaxTokens = isReasoningGemini
     ? Math.max(maxOutputTokens, Number(process.env.GEMINI_QUALITY_MAX_TOKENS || 32768))
     : maxOutputTokens;
   const effectiveTimeoutMs = Math.max(
     timeoutMs,
-    Number(process.env.GEMINI_TIMEOUT_MS || (/^gemini-4/i.test(cleanModel) ? 300000 : 0)),
+    Number(process.env.GEMINI_TIMEOUT_MS || (isReasoningGemini ? 300000 : 0)),
   );
   const headers = {
     'content-type': 'application/json',

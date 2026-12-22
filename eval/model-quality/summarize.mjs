@@ -18,7 +18,7 @@ export function normalizedUsage(u, family) {
   return {
     inputTokens: (u.input_tokens ?? u.prompt_tokens ?? 0) + cacheRead + cacheWrite,
     outputTokens: u.output_tokens ?? u.completion_tokens ?? 0,
-    reasoningTokens: u.output_tokens_details?.reasoning_tokens ?? u.completion_tokens_details?.reasoning_tokens ?? 0,
+    reasoningTokens: u.output_tokens_details?.reasoning_tokens ?? u.output_tokens_details?.thinking_tokens ?? u.completion_tokens_details?.reasoning_tokens ?? 0,
     cachedTokens: u.input_tokens_details?.cached_tokens ?? u.prompt_tokens_details?.cached_tokens ?? cacheRead,
     cacheWriteTokens: u.input_tokens_details?.cache_write_tokens ?? cacheWrite,
   };

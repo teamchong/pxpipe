@@ -29,9 +29,10 @@ afterEach(() => {
 });
 
 describe('public library API', () => {
-  it('recognizes the default scope (Fable 5 + Gemini 3.6 Flash + Gemini 3.7 Flash); Opus is OFF by default', () => {
+  it('recognizes the Tier 1 default scope (Fable 5 + Opus 5.6 + Gemini); Tier 2 models are OFF by default', () => {
     expect(isPxpipeSupportedModel('claude-fable-5')).toBe(true);
     expect(isPxpipeSupportedModel('claude-fable-5-high')).toBe(true);
+    expect(isPxpipeSupportedModel('claude-opus-5-6')).toBe(true);
     expect(isPxpipeSupportedModel('google/gemini-3.6-flash')).toBe(true);
     expect(isPxpipeSupportedModel('google/gemini-3.7-flash')).toBe(true);
     expect(isPxpipeSupportedModel('gemini-3.6-flash-preview')).toBe(false);
@@ -42,9 +43,10 @@ describe('public library API', () => {
     // scope — an unrecognized prefix in front of a known id still matches.
     expect(isPxpipeSupportedModel('untrusted/google/gemini-3.6-flash')).toBe(true);
     expect(isPxpipeSupportedModel('untrusted/google/gemini-3.7-flash')).toBe(true);
-    // Opus 5 is OPT-IN, not in the default scope: it reads imaged context at
-    // 2/15 exact recall vs Fable's 13/15, so compressing it by default hands
-    // the operator's main driver a silent-misread failure mode.
+    // Tier 2 gist-only models (Sonnet 5.6, Opus 5.5, Opus 5) are OPT-IN, not
+    // in the default scope — only Tier 1 full-fidelity readers are default on.
+    expect(isPxpipeSupportedModel('claude-sonnet-5-6')).toBe(false);
+    expect(isPxpipeSupportedModel('claude-opus-5-5')).toBe(false);
     expect(isPxpipeSupportedModel('claude-opus-5')).toBe(false);
     // Opus 4.8 is OPT-IN, not in the default scope — same pipeline/render as
     // Fable, but it reads imaged content at a tax (FINDINGS.md 2026-06-16), so
@@ -138,7 +140,7 @@ describe('public library API', () => {
       expect(isPxpipeSupportedGptModel('grok-4.20')).toBe(false);
       expect(getAllowedModelBases()).not.toContain('grok-4.5');
       expect(getAllowedModelBases()).not.toContain('grok-4.6');
-      expect(getAllowedModelBases()).toEqual(['claude-fable-5', 'claude-opus-5-5', 'gemini']);
+      expect(getAllowedModelBases()).toEqual(['claude-fable-5', 'claude-opus-5-6', 'gemini']);
 
       process.env.PXPIPE_MODELS = 'claude-fable-5,gpt-5.6-sol,grok-4.6';
       expect(isPxpipeSupportedGptModel('grok-4.6')).toBe(true);

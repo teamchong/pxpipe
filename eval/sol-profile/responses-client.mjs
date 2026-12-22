@@ -15,6 +15,14 @@ function messagesEndpoint() {
   return base.endsWith('/messages') ? base : `${base}/messages`;
 }
 
+export function anthropicMessagesEndpoint() {
+  const base = (process.env.ANTHROPIC_UPSTREAM || process.env.ANTHROPIC_BASE_URL || '').replace(/\/$/, '');
+  if (!base) return null;
+  if (new URL(base).port === '47821') throw new Error('refuse pxpipe');
+  if (base.endsWith('/messages')) return base;
+  return base.endsWith('/v1') ? `${base}/messages` : `${base}/v1/messages`;
+}
+
 function anthropicContent(content) {
   return content.map((part) => {
     if (part.type === 'input_text') return { type: 'text', text: part.text };
@@ -80,6 +88,56 @@ export function responseBody(model, content, maxOutputTokens, reasoningEffort = 
 
 export async function callResponses({ model, content, maxOutputTokens, timeoutMs, reasoningEffort = 'none' }) {
   if (/^claude-/i.test(model || '')) {
+    const directEndpoint = anthropicMessagesEndpoint();
+    const apiKey = process.env.ANTHROPIC_API_KEY;
+    if (directEndpoint && apiKey) {
+      const payload = JSON.stringify({
+        model,
+        max_tokens: maxOutputTokens,
+        messages: [{ role: 'user', content: anthropicContent(content) }],
+      });
+      const started = Date.now();
+      for (let attempt = 0; attempt <= 3; attempt++) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const response = await fetch(directEndpoint, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'anthropic-version': '2023-06-01',
+              'x-api-key': apiKey,
+            },
+            body: payload,
+            signal: controller.signal,
+          });
+          const raw = await response.text();
+          let json;
+          try {
+            json = JSON.parse(raw);
+          } catch {
+            if (attempt < 3 && response.status >= 500) {
+              await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+              continue;
+            }
+            throw new Error(`non-json HTTP ${response.status}: ${raw.slice(0, 160)}`);
+          }
+          if (!response.ok) {
+            if (attempt < 3 && (response.status === 429 || response.status === 529 || response.status >= 500)) {
+              await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+              continue;
+            }
+            throw new Error(`HTTP ${response.status}: ${json?.error?.message || raw.slice(0, 160)}`);
+          }
+          const text = Array.isArray(json.content)
+            ? json.content.filter((part) => part?.type === 'text').map((part) => part.text).join('\n')
+            : '';
+          return { text: text.trim(), usage: json.usage || null, ms: Date.now() - started };
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    }
     // Max-subscription tty harness (eval/lib/anthropic-client.mjs); no API key.
     const { createClient } = await import('../lib/anthropic-client.mjs');
     const started = Date.now();

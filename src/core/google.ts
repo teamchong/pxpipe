@@ -998,13 +998,32 @@ async function planGoogleHistory(
         `[Earlier user turns in this session (prior context only - superseded by later turns):\n${priorLines.join('\n')}]`,
       );
     }
-    if (collapsedActiveIndices.length > 0) {
-      const activeVerbatim = activeUserIndices
+    // Pin ONLY when the LIVE user turn is itself inside the collapse range, and pin
+    // only the chain members that are. A turn outside [start, endExclusive) is passed
+    // through as an original `contents` entry, so it is ALREADY native text in this
+    // same request: pinning it re-sends identical bytes verbatim (up to
+    // LATEST_COLLAPSED_USER_VERBATIM_CHARS) plus a 600-char echo in the guard.
+    //
+    // This is the rule the Responses planner states as CRITICAL for the same reason
+    // ("pin ONLY when the latest user turn falls INSIDE the collapse range. If it sits
+    // in the kept tail (ordinary interactive turn) it is already native text"), and the
+    // branch buildLiveRequestGuard documents for it: the no-pin form exists precisely
+    // for the "interactive shape, where the latest user turn is already native text in
+    // the kept tail". Gating on `collapsedActiveIndices` instead let an interjection in
+    // the kept tail take the pinned branch whenever any ANCESTOR prompt was in range.
+    //
+    // Nothing is lost either way: every index dropped here is outside the collapsed
+    // span by construction, hence still in `contents` verbatim.
+    const liveUserIdx = activeUserIndices[activeUserIndices.length - 1];
+    const livePinned =
+      liveUserIdx !== undefined && liveUserIdx >= start && liveUserIdx < endExclusive;
+    if (livePinned) {
+      const activeVerbatim = collapsedActiveIndices
         .map(
           (i) => `<user t="${i}">\n${verbatimTaskText(units[i]!.userText!)}\n</user>`,
         )
         .join('\n\n');
-      const activeSummary = activeUserIndices
+      const activeSummary = collapsedActiveIndices
         .map((i) => `<user t="${i}"> ${compactPreview(units[i]!.userText!)} </user>`)
         .join(' ');
       blocks.push(pinnedRequestBlock(activeVerbatim).trim());

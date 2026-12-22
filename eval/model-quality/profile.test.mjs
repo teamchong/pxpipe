@@ -10,6 +10,7 @@ import { openAIImageDetail, historyFactSheet } from '../../dist/core/openai.js';
 import { summarize, normalizedUsage } from './summarize.mjs';
 import { inferenceSettings } from './clients.mjs';
 import { buildAgyEnv, agyUsageToMetadata, parseAgyOutput } from '../gemini-profile/gemini-client.mjs';
+import { anthropicMessagesEndpoint } from '../sol-profile/responses-client.mjs';
 
 test('built modules are fresh before paid evaluation', () => assertBuildFresh());
 
@@ -22,14 +23,9 @@ for (const model of [
   'gemini-3.6-flash',
   'gemini-3.8-flash',
   'gemini-4-carbon',
-  'gemini-4-hydrogen',
-  'gemini-4-neon',
-  'gemini-helium',
-  'claude-fable-5',
-  'claude-opus-5',
-  'workers-ai/@cf/qwen/qwen3.8-27b',
-  '@cf/zai-org/glm-5.3-flash',
-  'unknown-model',
+  'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-helium',
+  'claude-fable-5', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-5',
+  'workers-ai/@cf/qwen/qwen3.8-27b', '@cf/zai-org/glm-5.3-flash', 'unknown-model',
 ]) {
   test(`${model}: eval uses the runtime profile and exact renderer bytes`, async () => {
     const p = resolveGptProfile(model);
@@ -162,5 +158,27 @@ test('agy CLI adapter scrubs proxy/parent env and maps usage to Gemini usageMeta
   } finally {
     if (oldCli === undefined) delete process.env.AGY_CLI; else process.env.AGY_CLI = oldCli;
     if (oldEff === undefined) delete process.env.AGY_EFFORT; else process.env.AGY_EFFORT = oldEff;
+  }
+});
+
+test('anthropicMessagesEndpoint resolves direct upstream and refuses pxpipe port', () => {
+  const oldUp = process.env.ANTHROPIC_UPSTREAM;
+  const oldBase = process.env.ANTHROPIC_BASE_URL;
+  try {
+    delete process.env.ANTHROPIC_UPSTREAM;
+    delete process.env.ANTHROPIC_BASE_URL;
+    assert.equal(anthropicMessagesEndpoint(), null);
+
+    process.env.ANTHROPIC_UPSTREAM = 'http://127.0.0.1:49449/anthropic';
+    assert.equal(anthropicMessagesEndpoint(), 'http://127.0.0.1:49449/anthropic/v1/messages');
+
+    process.env.ANTHROPIC_UPSTREAM = 'http://127.0.0.1:49449/anthropic/v1';
+    assert.equal(anthropicMessagesEndpoint(), 'http://127.0.0.1:49449/anthropic/v1/messages');
+
+    process.env.ANTHROPIC_UPSTREAM = 'http://127.0.0.1:47821/anthropic';
+    assert.throws(() => anthropicMessagesEndpoint(), /refuse pxpipe/);
+  } finally {
+    if (oldUp === undefined) delete process.env.ANTHROPIC_UPSTREAM; else process.env.ANTHROPIC_UPSTREAM = oldUp;
+    if (oldBase === undefined) delete process.env.ANTHROPIC_BASE_URL; else process.env.ANTHROPIC_BASE_URL = oldBase;
   }
 });

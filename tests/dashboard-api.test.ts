@@ -183,25 +183,34 @@ describe('serveFragment', () => {
     dash.handleCompressionToggle({ enabled: true });
   });
 
-  it('renders opt-in GPT 5.5/5.6 chips and mutates the single model scope', async () => {
+  it('renders tier-organized model chips and mutates the single model scope', async () => {
     const prev = process.env.PXPIPE_MODELS;
     try {
       delete process.env.PXPIPE_MODELS;
-      setAllowedModelBases(null); // reset to built-in Fable-only default
+      setAllowedModelBases(null); // reset to built-in Tier 1 default
       const off = await (await dash.serveFragment('models', url, 1234)).text();
-      expect(off).toContain('Image OpenAI Responses models');
+      expect(off).toContain('Tier 1 (default on)');
+      expect(off).toContain('Tier 2 (opt-in · gist-only)');
+      expect(off).toContain('Narrow / experimental');
       expect(off).not.toContain('<div class="models" style="display:none">');
       // PXPIPE_MODELS textbox mirrors the live scope as CSV.
       expect(off).toContain('name="list"');
-      expect(off).toContain('value="claude-fable-5,claude-opus-5-5,gemini"');
+      expect(off).toContain('value="claude-fable-5,claude-opus-5-6,gemini"');
+      expect(off).toContain('Opus 5.6 ✓</button>');
+      expect(off).toContain('Sonnet 5.6</button>');
+      expect(off).toContain('Opus 5.5</button>');
       expect(off).toContain('GPT 5.6 Sol</button>');
       expect(off).toContain('GPT 5.5</button>');
       // Family chip is lit by default; per-version chips exist for narrowing.
       expect(off).toContain('Gemini (all versions) ✓</button>');
       expect(off).toContain('Gemini 3.8 Flash</button>');
-      // Sol remains available and ordered before GPT 5.5.
+      // Tier 1 appears before Tier 2, and Sol remains ordered before GPT 5.5.
+      expect(off.indexOf('Opus 5.6')).toBeLessThan(off.indexOf('Sonnet 5.6'));
       expect(off.indexOf('GPT 5.6 Sol')).toBeLessThan(off.indexOf('GPT 5.5'));
       expect(getAllowedModelBases()).toContain('claude-fable-5');
+      expect(getAllowedModelBases()).toContain('claude-opus-5-6');
+      expect(getAllowedModelBases()).not.toContain('claude-opus-5-5');
+      expect(getAllowedModelBases()).not.toContain('claude-sonnet-5-6');
       expect(getAllowedModelBases()).not.toContain('grok-4.5');
       expect(getAllowedModelBases()).not.toContain('gpt-5.6-sol');
       expect(getAllowedModelBases()).not.toContain('gpt-5.5');
@@ -214,7 +223,7 @@ describe('serveFragment', () => {
       expect(getAllowedModelBases()).toContain('gpt-5.5');
       expect(getAllowedModelBases()).toContain('gpt-5.6-sol');
       // Chip flips are reflected back into the textbox CSV.
-      expect(onBoth).toContain('value="claude-fable-5,claude-opus-5-5,gemini,gpt-5.6-sol,gpt-5.5"');
+      expect(onBoth).toContain('value="claude-fable-5,claude-opus-5-6,gemini,gpt-5.6-sol,gpt-5.5"');
       // Opting the Gemini family off is a real opt-out: the chip unlights and
       // the base leaves the scope.
       dash.handleModelsToggle('gemini', false);
@@ -261,7 +270,7 @@ describe('serveFragment', () => {
       });
 
       persisting.handleModelsToggle('gpt-5.6-sol', true);
-      expect(saved.at(-1)).toEqual(['claude-fable-5', 'claude-opus-5-5', 'gemini', 'gpt-5.6-sol']);
+      expect(saved.at(-1)).toEqual(['claude-fable-5', 'claude-opus-5-6', 'gemini', 'gpt-5.6-sol']);
       persisting.handleModelsSet('claude-fable-5');
       expect(saved.at(-1)).toEqual(['claude-fable-5']);
       // Empty scope persists too (round-trips as 'off' on load).

@@ -26,21 +26,26 @@ function baseModelId(model: string): string {
 /** Dashboard runtime override; null = fall back to PXPIPE_MODELS env / built-in default. In-memory only. */
 let runtimeModelBases: readonly string[] | null = null;
 
-/** Built-in default scope when PXPIPE_MODELS is unset: Fable 5, Opus 5.5, and every Gemini model.
- *  Opus 5.5 is on at the spaced 5x8 profile: 93/98 gist, 0/16 confabulations,
- *  100/100 arithmetic (CLAUDE_SPACED_PROFILE).
- *  Everything else is opt-in via dashboard chips or PXPIPE_MODELS:
+/** Built-in default scope when PXPIPE_MODELS is unset: Tier 1 full-fidelity readers only —
+ *  Fable 5, Opus 5.6, and every Gemini model.
+ *  Opus 5.6 hits 100/100 arithmetic, 97/98 gist, 18/18 state, 0/16 confabulations,
+ *  and 15/15 pure-image dense hex on CLAUDE_SPACED_PROFILE (+2px rows).
+ *  Tier 2 gist-only readers and experimental models are opt-in via dashboard chips or PXPIPE_MODELS:
+ *  - Sonnet 5.6 — Tier 2 on CLAUDE_SPACED_PROFILE: 100/100 arithmetic, 98/98 gist,
+ *    18/18 state, 0/16 confabulations, 15/15 hex w/ factsheet, 9/15 pure-image dense hex.
+ *  - Opus 5.5 — Tier 2 on CLAUDE_SPACED_PROFILE: 100/100 arithmetic, 94/98 gist,
+ *    17/18 state, 0/16 confabulations, 3/15 dense hex.
+ *  - Opus 5 — 2/15 exact recall on imaged context (DeepSWE v1.1 eval);
+ *    task pass rate holds but dense recall does not.
+ *  - Grok 4.5/4.6 — native 14px: 100/100 arithmetic, 97/98 gist, 17/18 state; hex 0/15.
+ *  - GPT 5.6 Sol — 98/100 production arithmetic, but 79/93 completed gist,
+ *    4/15 completed guard confabulations, and 0/15 dense hex.
  *  - Opus 4.7/4.8 — worse at reading imaged content (FINDINGS.md 2026-06-16:
  *    Opus 4.8 ~2pp arithmetic, 6/15 dense-hex vs Fable 100/100).
  *  - GPT 5.5 — degrades on imaged history/context.
- *  - GPT 5.6 Sol — 98/100 production arithmetic, but 79/93 completed gist,
- *    4/15 completed guard confabulations, and 0/15 dense hex.
- *  - Grok 4.5/4.6 — native 14px: 100/100 arithmetic, 97/98 gist, 17/18 state; hex 0/15.
- *  - Opus 5 — 2/15 exact recall on imaged context (DeepSWE v1.1 eval);
- *    task pass rate holds but dense recall does not.
  *  All remain available for explicit opt-in.
  *  Silently imaging weak or unvalidated readers is the wrong default. */
-/** Model bases imaged with no configuration at all.
+/** Model bases imaged with no configuration at all (Tier 1 full-fidelity readers).
  *
  *  Exported so documentation can be checked against it instead of restating it.
  *  The README and this list disagreed once already: Opus 5 was dropped here after
@@ -51,7 +56,7 @@ let runtimeModelBases: readonly string[] | null = null;
  *  is the ordinary path — drop `gemini` from PXPIPE_MODELS or click the chip off —
  *  which only works because the Google gate in proxy.ts/dashboard.ts consults
  *  this list and nothing else. */
-export const DEFAULT_MODEL_BASES = ['claude-fable-5', 'claude-opus-5-5', 'gemini'];
+export const DEFAULT_MODEL_BASES = ['claude-fable-5', 'claude-opus-5-6', 'gemini'];
 
 function falsey(v: string): boolean {
   return /^(0|false|no|off|none)$/i.test(v.trim());
@@ -59,7 +64,7 @@ function falsey(v: string): boolean {
 
 /** PXPIPE_MODELS env / built-in default, ignoring the runtime override. One CSV
  *  controls every family (Claude + GPT). Resolution (read per-call so scope flips LIVE):
- *  - unset or empty        → built-in default (Fable 5, Opus 5.5, every Gemini)
+ *  - unset or empty        → built-in default (Tier 1: Fable 5, Opus 5.6, every Gemini)
  *  - `off`/`0`/`false`/... → compress nothing
  *  - CSV of model bases    → exactly those families (e.g. `claude-fable-5,gpt-5.6-sol`) */
 function envOrDefaultBases(): string[] {

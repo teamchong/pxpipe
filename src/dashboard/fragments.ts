@@ -75,33 +75,32 @@ export function renderToggleFragment(enabled: boolean): string {
 
 // ---- compress scope (which models get imaged) ----------------------------
 
-/** Chip catalog — UNION with env scope + active set, so env-var models stay toggleable. Labels are cosmetic. */
-const MODEL_CATALOG: ReadonlyArray<{ id: string; label: string }> = [
+/** Chip catalog organized by vision-fidelity tier — UNION with env scope + active set,
+ *  so env-var/CSV custom models always stay toggleable. Labels are cosmetic. */
+const TIER1_MODEL_CATALOG: ReadonlyArray<{ id: string; label: string }> = [
   { id: 'claude-fable-5', label: 'Fable 5 (all versions)' },
-  { id: 'claude-opus-5', label: 'Opus 5' },
+  { id: 'claude-opus-5-6', label: 'Opus 5.6' },
+  // `gemini` is the family base (default on): covers 3.6/3.7/3.8, Pro, 4, Helium,
+  // and whatever ships next. Per-version chips below narrow scope after opting off.
+  { id: 'gemini', label: 'Gemini (all versions)' },
+];
+
+const TIER2_MODEL_CATALOG: ReadonlyArray<{ id: string; label: string }> = [
+  { id: 'claude-sonnet-5-6', label: 'Sonnet 5.6' },
   { id: 'claude-opus-5-5', label: 'Opus 5.5' },
-  { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5' },
-];
-
-const GPT_MODEL_CATALOG: ReadonlyArray<{ id: string; label: string }> = [
-  { id: 'gpt-5.6-sol', label: 'GPT 5.6 Sol' },
-  { id: 'gpt-5.5', label: 'GPT 5.5' },
-];
-
-const GROK_MODEL_CATALOG: ReadonlyArray<{ id: string; label: string }> = [
+  { id: 'claude-opus-5', label: 'Opus 5' },
   { id: 'grok-4.6', label: 'Grok 4.6' },
   { id: 'grok-4.5', label: 'Grok 4.5' },
+  { id: 'gpt-5.6-sol', label: 'GPT 5.6 Sol' },
 ];
 
-const GEMINI_MODEL_CATALOG: ReadonlyArray<{ id: string; label: string }> = [
-  // `gemini` is the family base (default on): covers 3.6/3.7/3.8, Pro, 4, 5 and
-  // whatever ships next. The per-version chips are for narrowing scope after
-  // opting the family off.
-  { id: 'gemini', label: 'Gemini (all versions)' },
-  { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash' },
-  { id: 'gemini-3.7-flash', label: 'Gemini 3.7 Flash' },
-  { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
+const NARROW_EXPERIMENTAL_CATALOG: ReadonlyArray<{ id: string; label: string }> = [
   { id: 'gemini-4', label: 'Gemini 4' },
+  { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
+  { id: 'gemini-3.7-flash', label: 'Gemini 3.7 Flash' },
+  { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash' },
+  { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5' },
+  { id: 'gpt-5.5', label: 'GPT 5.5' },
 ];
 
 export function renderModelsFragment(
@@ -110,19 +109,20 @@ export function renderModelsFragment(
   enabled: boolean,
 ): string {
   const on = new Set(active);
+  const tier1Ids = new Set(TIER1_MODEL_CATALOG.map((m) => m.id));
+  const tier2Ids = new Set(TIER2_MODEL_CATALOG.map((m) => m.id));
   const labelOf = new Map(
-    [...MODEL_CATALOG, ...GPT_MODEL_CATALOG, ...GROK_MODEL_CATALOG, ...GEMINI_MODEL_CATALOG].map((m) => [m.id, m.label]),
+    [...TIER1_MODEL_CATALOG, ...TIER2_MODEL_CATALOG, ...NARROW_EXPERIMENTAL_CATALOG].map((m) => [m.id, m.label]),
   );
   // Union the catalog with env-configured + active ids so PXPIPE_MODELS-enabled
-  // families always show as toggles, then split into chip rows (Claude /
-  // OpenAI Responses / Gemini) plus the PXPIPE_MODELS CSV textbox that mirrors the scope.
+  // families always show as toggles, then split into tier rows (Tier 1 default-on /
+  // Tier 2 gist-only opt-in / Narrow & experimental) plus the PXPIPE_MODELS CSV textbox.
   const ids: string[] = [];
   const seen = new Set<string>();
   for (const id of [
-    ...MODEL_CATALOG.map((m) => m.id),
-    ...GPT_MODEL_CATALOG.map((m) => m.id),
-    ...GROK_MODEL_CATALOG.map((m) => m.id),
-    ...GEMINI_MODEL_CATALOG.map((m) => m.id),
+    ...TIER1_MODEL_CATALOG.map((m) => m.id),
+    ...TIER2_MODEL_CATALOG.map((m) => m.id),
+    ...NARROW_EXPERIMENTAL_CATALOG.map((m) => m.id),
     ...configured,
     ...active,
   ]) {
@@ -140,12 +140,10 @@ export function renderModelsFragment(
       `hx-vals='${escapeHtml(`{"model":${JSON.stringify(id)},"on":${!lit}}`)}'>${escapeHtml(label)}${lit ? ' ✓' : ''}</button>`
     );
   };
-  const claudeChips = ids.filter((id) => id.startsWith('claude')).map(chipFor).join('');
-  const geminiChips = ids.filter((id) => id.includes('gemini')).map(chipFor).join('');
-  const gptChips = ids.filter((id) => id.startsWith('gpt')).map(chipFor).join('');
-  const grokChips = ids.filter((id) => id.startsWith('grok')).map(chipFor).join('');
-  const otherChips = ids
-    .filter((id) => !id.startsWith('claude') && !id.startsWith('gpt') && !id.startsWith('grok') && !id.includes('gemini'))
+  const tier1Chips = ids.filter((id) => tier1Ids.has(id)).map(chipFor).join('');
+  const tier2Chips = ids.filter((id) => tier2Ids.has(id)).map(chipFor).join('');
+  const narrowExpChips = ids
+    .filter((id) => !tier1Ids.has(id) && !tier2Ids.has(id))
     .map(chipFor)
     .join('');
   const moot = enabled
@@ -154,21 +152,19 @@ export function renderModelsFragment(
   return (
     moot +
     `<div class="models">` +
-    `<span class="models-label">Image Claude models</span>` +
-    claudeChips +
-    `<span class="hint">unlisted models get plain text</span>` +
+    `<span class="models-label">Tier 1 (default on)</span>` +
+    tier1Chips +
+    `<span class="hint">full-fidelity readers · toggle off to opt out</span>` +
     `</div>` +
     `<div class="models">` +
-    `<span class="models-label">Image Gemini models</span>` +
-    geminiChips +
-    `<span class="hint">on by default · toggle off to opt out · 100/100 vision reader</span>` +
+    `<span class="models-label">Tier 2 (opt-in · gist-only)</span>` +
+    tier2Chips +
+    `<span class="hint">safe in tool-equipped agent sessions · not byte-exact on dense logs</span>` +
     `</div>` +
     `<div class="models">` +
-    `<span class="models-label">Image OpenAI Responses models</span>` +
-    gptChips +
-    grokChips +
-    otherChips +
-    `<span class="hint">opt-in · no Anthropic cache_control</span>` +
+    `<span class="models-label">Narrow / experimental</span>` +
+    narrowExpChips +
+    `<span class="hint">narrow Gemini versions or legacy/experimental opt-in · unlisted models get plain text</span>` +
     `</div>` +
     `<div class="models">` +
     `<span class="models-label">PXPIPE_MODELS</span>` +
@@ -991,8 +987,8 @@ const CSS = `
   .chip.on { background: var(--flame-tint); color: var(--flame-ink); border-color: var(--flame);
     font-weight: 600; }
 
-  /* collapsed model-scope section (#116): the default compress scope is Fable 5
-     only, so the three family rows stay hidden until the user opts in. The
+  /* collapsed model-scope section (#116): Tier 1 readers are on by default,
+     so the tier chip rows stay collapsed until the user expands them. The
      <details> wrapper lives in the static shell — NOT inside #frag-models —
      because the every-2s innerHTML poll would otherwise reset its open state. */
   .models-collapse { margin: 0 0 18px; }
@@ -1333,8 +1329,8 @@ pxpipe warp -- cursor-agent</pre>
 </details>
 
 <details class="models-collapse">
-  <summary class="models-summary">Image model scope <span class="hint">Fable 5, Gemini 3.6 Flash, and Gemini 3.7 Flash by default · expand to experiment with other families</span></summary>
-  <div class="models-warning">⚠ Image compression is validated for Fable 5, Gemini 3.6 Flash, and Gemini 3.7 Flash — other families can use <strong>more</strong> tokens, not less. Opt in only for deliberate experiments.</div>
+  <summary class="models-summary">Image model scope <span class="hint">Tier 1 full-fidelity readers (Fable 5, Opus 5.6, Gemini) on by default · expand for Tier 2 or overrides</span></summary>
+  <div class="models-warning">⚠ Tier 1 readers (Fable 5, Opus 5.6, Gemini) are validated for pure-image dense fidelity and on by default. Tier 2 models are gist-only (safe in live tool-equipped sessions, not byte-exact on dense logs/JSON); experimental/unsupported models can misread or use <strong>more</strong> tokens.</div>
   <div id="frag-models" hx-get="/fragments/models" hx-trigger="load, every 2s [!document.activeElement || document.activeElement.id !== 'models-csv']" hx-swap="innerHTML"></div>
   <div class="models-routing"><span class="hint">imaging scope ≠ provider routing — non-Anthropic IDs also need routing env on the proxy</span> <button class="mini-btn" type="button" onclick="document.getElementById('routing-help').showModal()">routing help</button></div>
 </details>

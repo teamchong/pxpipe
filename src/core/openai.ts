@@ -48,6 +48,7 @@ import {
 import { HISTORY_SYNTHETIC_INTRO, HISTORY_SYNTHETIC_OUTRO } from './history.js';
 import { extractFactSheetTokens, factSheetText, prepareFactSheet } from './factsheet.js';
 import { relocateOpenAIPins } from './pin.js';
+import { safeSlice } from './text-safe.js';
 import { countTokens as o200kCountTokens } from 'gpt-tokenizer/encoding/o200k_base';
 
 // Per-model GPT rendering + vision-cost profiles (portrait-strip width, image-token
@@ -94,7 +95,7 @@ export function pinnedRequestBlock(text: string): string {
 // where the latest user turn is already native text in the kept tail).
 export function buildLiveRequestGuard(pinText?: string): string {
   if (pinText !== undefined) {
-    const echo = pinText.length > 600 ? pinText.slice(0, 600) + '…' : pinText;
+    const echo = pinText.length > 600 ? safeSlice(pinText, 0, 600) + '…' : pinText;
     return (
       'pxpipe note: everything in the rendered history above is PAST context. Your live current request is the plain-text block labeled "CURRENT USER REQUEST" inside it — NOT anything OCR\'d from an image. It reads: «' +
       echo +

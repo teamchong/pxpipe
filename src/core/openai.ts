@@ -48,6 +48,7 @@ import {
 import { HISTORY_SYNTHETIC_INTRO, HISTORY_SYNTHETIC_OUTRO } from './history.js';
 import { extractFactSheetTokens, factSheetText, prepareFactSheet } from './factsheet.js';
 import { relocateOpenAIPins } from './pin.js';
+import { sessionAnchorText } from './session-state.js';
 import { countTokens as o200kCountTokens } from 'gpt-tokenizer/encoding/o200k_base';
 
 // Per-model GPT rendering + vision-cost profiles (portrait-strip width, image-token
@@ -445,11 +446,43 @@ function setTextContent(msg: OpenAIChatMessage, text: string): void {
   }
 }
 
+/** Text blocks of one chat message, UNJOINED. sessionAnchorText selects among
+ *  blocks, so handing it one joined string would defeat the selection. */
+function textBlocks(content: OpenAIChatMessage['content']): string[] {
+  if (typeof content === 'string') return [content];
+  if (!Array.isArray(content)) return [];
+  return content.filter(isTextPart).map((p) => p.text);
+}
+
+/**
+ * The text that identifies this conversation, by the same rule the Messages wire
+ * applies (transform.ts firstUserText -> sessionAnchorText).
+ *
+ * Returning the first user message's joined text broke that rule twice over. A
+ * block that is wholly a harness envelope is boilerplate every session of that
+ * client opens with -- `omp` sends the same <system-notice> device inventory, and
+ * pxpipe supports omp on this wire -- so keying on it "merges every concurrent
+ * session into one record" (session-state.ts). And because the 4 KiB cap was
+ * applied AFTER joining, an envelope longer than the cap truncated the user's own
+ * prompt away entirely, which collides even when the prompt shares the turn.
+ *
+ * sessionAnchorText selects the first non-envelope block and THEN caps, so the cap
+ * can no longer eat the prompt. It is also the single place the 4 KiB cap lives.
+ *
+ * Scanning the leading user run rather than one message matches the Messages rule
+ * ("every user message before the first assistant"); `system`/`developer` are
+ * skipped rather than ending the scan because on this wire they ride in
+ * `messages`. Widening the scan cannot change an anchor that was already a real
+ * prompt: sessionAnchorText takes the FIRST non-envelope block it is given.
+ */
 function firstUserText(req: OpenAIChatRequest): string {
+  const texts: string[] = [];
   for (const msg of req.messages) {
-    if (msg.role === 'user') return contentText(msg.content).slice(0, 4096);
+    if (msg.role === 'assistant') break;
+    if (msg.role !== 'user') continue;
+    texts.push(...textBlocks(msg.content));
   }
-  return '';
+  return sessionAnchorText(texts);
 }
 
 function responsesContentText(content: ResponsesInputItem['content']): string {
@@ -465,17 +498,36 @@ function responsesContentText(content: ResponsesInputItem['content']): string {
     .join('\n\n');
 }
 
+/** Responses counterpart of textBlocks: `input_text` parts, UNJOINED. */
+function responsesTextBlocks(content: ResponsesInputItem['content']): string[] {
+  if (typeof content === 'string') return [content];
+  if (!Array.isArray(content)) return [];
+  return content
+    .filter((p): p is ResponsesInputTextPart =>
+      typeof p === 'object'
+      && p !== null
+      && (p as { type?: unknown }).type === 'input_text'
+      && typeof (p as { text?: unknown }).text === 'string')
+    .map((p) => p.text);
+}
+
+/** Same rule as {@link firstUserText}, on the Responses shapes. Items with no
+ *  `role` (function_call, function_call_output, reasoning) are skipped rather
+ *  than ending the scan; only an assistant turn ends it. */
 function firstResponsesUserText(
   inputWasString: boolean,
   originalInput: string | undefined,
   inputItems: Array<ResponsesInputItem | Record<string, unknown>>,
 ): string {
-  if (inputWasString) return (originalInput ?? '').slice(0, 4096);
+  if (inputWasString) return sessionAnchorText([originalInput ?? '']);
+  const texts: string[] = [];
   for (const item of inputItems) {
-    if ((item as ResponsesInputItem).role !== 'user') continue;
-    return responsesContentText((item as ResponsesInputItem).content).slice(0, 4096);
+    const role = (item as ResponsesInputItem).role;
+    if (role === 'assistant') break;
+    if (role !== 'user') continue;
+    texts.push(...responsesTextBlocks((item as ResponsesInputItem).content));
   }
-  return '';
+  return sessionAnchorText(texts);
 }
 
 function isFunctionTool(tool: unknown): tool is OpenAIFunctionTool {

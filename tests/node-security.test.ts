@@ -166,6 +166,17 @@ describe('Node dashboard security', () => {
     expect(response.status).toBe(403);
   });
 
+  it('accepts dashboard requests with an RFC 6761 *.localhost Host header', async () => {
+    const { base } = await startNode();
+    const port = new URL(base).port;
+    const response = await fetch(`${base}/proxy-stats`, {
+      headers: {
+        host: `pxpipe.localhost:${port}`,
+      },
+    });
+    expect(response.status).toBe(200);
+  });
+
   it('creates the event log and containing directory with private permissions', async () => {
     const { base, eventsFile } = await startNode();
     await fetch(`${base}/v1/messages`, {

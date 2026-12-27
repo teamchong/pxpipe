@@ -583,7 +583,7 @@ function isLoopbackAddress(address: string | undefined): boolean {
 
 function isLoopbackHostname(hostname: string): boolean {
   const host = hostname.toLowerCase();
-  return host === 'localhost' || host === '[::1]' || host === '::1'
+  return host === 'localhost' || host.endsWith('.localhost') || host === '[::1]' || host === '::1'
     || (isIP(host) === 4 && host.split('.')[0] === '127');
 }
 

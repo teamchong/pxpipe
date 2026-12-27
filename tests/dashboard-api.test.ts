@@ -200,9 +200,11 @@ describe('serveFragment', () => {
       expect(off).toContain('Sonnet 5.6</button>');
       expect(off).toContain('Opus 5.5</button>');
       expect(off).toContain('GPT 5.6 Sol</button>');
+      expect(off).toContain('GPT 6.3 Astra</button>');
       expect(off).toContain('GPT 5.5</button>');
       // Family chip is lit by default; per-version chips exist for narrowing.
       expect(off).toContain('Gemini (all versions) ✓</button>');
+      expect(off).toContain('Gemini Helium</button>');
       expect(off).toContain('Gemini 3.8 Flash</button>');
       // Tier 1 appears before Tier 2, and Sol remains ordered before GPT 5.5.
       expect(off.indexOf('Opus 5.6')).toBeLessThan(off.indexOf('Sonnet 5.6'));
@@ -213,6 +215,7 @@ describe('serveFragment', () => {
       expect(getAllowedModelBases()).not.toContain('claude-sonnet-5-6');
       expect(getAllowedModelBases()).not.toContain('grok-4.5');
       expect(getAllowedModelBases()).not.toContain('gpt-5.6-sol');
+      expect(getAllowedModelBases()).not.toContain('gpt-6.3-astra');
       expect(getAllowedModelBases()).not.toContain('gpt-5.5');
 
       dash.handleModelsToggle('gpt-5.6-sol', true);

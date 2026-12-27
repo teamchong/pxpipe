@@ -95,11 +95,13 @@ const TIER2_MODEL_CATALOG: ReadonlyArray<{ id: string; label: string }> = [
 ];
 
 const NARROW_EXPERIMENTAL_CATALOG: ReadonlyArray<{ id: string; label: string }> = [
+  { id: 'gemini-helium', label: 'Gemini Helium' },
   { id: 'gemini-4', label: 'Gemini 4' },
   { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
   { id: 'gemini-3.7-flash', label: 'Gemini 3.7 Flash' },
   { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash' },
   { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5' },
+  { id: 'gpt-6.3-astra', label: 'GPT 6.3 Astra' },
   { id: 'gpt-5.5', label: 'GPT 5.5' },
 ];
 

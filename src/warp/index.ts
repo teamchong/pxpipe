@@ -50,6 +50,7 @@ export function defaultRoutes(port: number): Route[] {
   return [
     parseRoute(`api.anthropic.com/v1/messages*=http://127.0.0.1:${port}`),
     parseRoute(`api.openai.com/v1/responses=http://127.0.0.1:${port}`),
+    parseRoute(`api.openai.com/v1/chat/completions=http://127.0.0.1:${port}`),
     parseRoute(`chatgpt.com/backend-api/codex/responses=http://127.0.0.1:${port}`),
     parseRoute(`daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent*=http://127.0.0.1:${port}`),
     parseRoute(`daily-cloudcode-pa.googleapis.com/v1internal:generateContent*=http://127.0.0.1:${port}`),

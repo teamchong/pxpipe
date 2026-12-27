@@ -121,6 +121,7 @@ describe('Codex warp default routes', () => {
   it('matches OpenAI and ChatGPT Codex Responses endpoints without intercepting compact or models', () => {
     const routes = defaultRoutes(47821);
     expect(matchRoute(routes, 'api.openai.com:443', '/v1/responses')).not.toBeNull();
+    expect(matchRoute(routes, 'api.openai.com:443', '/v1/chat/completions')).not.toBeNull();
     expect(matchRoute(routes, 'chatgpt.com:443', '/backend-api/codex/responses')).not.toBeNull();
 
     // Non-inference sibling paths stay untouched so Codex model listing and

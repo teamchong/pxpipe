@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createProxy } from '../src/core/proxy.js';
 import { isGoogleInferencePath, transformGoogleGenerateContent } from '../src/core/google.js';
 import { matchRoute, parseRoute } from '../src/warp/route.js';
+import { defaultRoutes } from '../src/warp/index.js';
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -18,9 +19,12 @@ describe('Antigravity CloudCode PA inference routing', () => {
   });
 
   it('matches warp default route for Antigravity streamGenerateContent', () => {
-    const route = parseRoute('daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent*=http://127.0.0.1:47821');
-    expect(matchRoute([route], 'daily-cloudcode-pa.googleapis.com:443', '/v1internal:streamGenerateContent?alt=sse')).not.toBeNull();
-    expect(matchRoute([route], 'daily-cloudcode-pa.googleapis.com:443', '/v1internal:loadCodeAssist')).toBeNull();
+    const routes = defaultRoutes(47821);
+    expect(matchRoute(routes, 'daily-cloudcode-pa.googleapis.com:443', '/v1internal:streamGenerateContent?alt=sse')).not.toBeNull();
+    expect(matchRoute(routes, 'daily-cloudcode-pa.googleapis.com:443', '/v1internal:loadCodeAssist')).toBeNull();
+    expect(matchRoute(routes, 'cloudcode-pa.googleapis.com:443', '/v1internal:streamGenerateContent?alt=sse')).not.toBeNull();
+    expect(matchRoute(routes, 'cloudcode-pa.googleapis.com:443', '/v1internal:generateContent')).not.toBeNull();
+    expect(matchRoute(routes, 'cloudcode-pa.googleapis.com:443', '/v1internal:loadCodeAssist')).toBeNull();
   });
 
   it('transforms enveloped Antigravity request preserving outer fields', async () => {

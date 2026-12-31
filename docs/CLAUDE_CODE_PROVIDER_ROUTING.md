@@ -84,12 +84,12 @@ OPENAI_MODELS=deepseek/deepseek-v4.1-flash \
 npx pxpipe-proxy
 ```
 
-Because it also speaks the Messages API, setting
-`ANTHROPIC_UPSTREAM=https://api.martllm.com` keeps Claude models on the default
-Anthropic route; Claude Code then sends the same key as its
+Because it also speaks the Messages API, `ANTHROPIC_UPSTREAM=https://api.martllm.com`
+can take the default Anthropic route too, with the model set to a MartLLM id
+(MartLLM does not serve Claude models); Claude Code then sends the same key as its
 `ANTHROPIC_AUTH_TOKEN`, which pxpipe forwards. Swap `OPENAI_MODELS` for any id
 from `https://api.martllm.com/v1/models`. A short text request returned a reply
-through both routes (`createProxy` handler, 2026-11-10); image-compressed
+through the `OPENAI_MODELS` route (`createProxy` handler, 2026-11-10); image-compressed
 sessions and `count_tokens` savings were not measured, so treat this route as
 unprofiled, same as Novita above.
 

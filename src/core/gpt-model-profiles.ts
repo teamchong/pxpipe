@@ -285,6 +285,12 @@ const isGrokModel = (m: string): boolean => /^grok-/.test(m);
  *  instead of gating an unmeasured model with this profile. */
 const isQwenModel = (m: string): boolean => /qwen3\.8-27b/i.test(m);
 
+/** Kimi K3.2 Flash ids — measured viable on native 14px (100/100 arithmetic,
+ *  91/98 gist, 18/18 state, 15/15 exact hex, 0/15 confabulated on completed
+ *  sessions, 56–60% input-token savings). Other Kimi variants (e.g. kimi-k3)
+ *  are intentionally excluded so unmeasured variants do not inherit this profile. */
+const isKimiK32FlashModel = (m: string): boolean => /^kimi-k3\.2-flash(?:-|$)/i.test(m);
+
 /** Shared GPT geometry for the small patch-billed models; only the patch
  *  multiplier and the family list prices differ between the rules below. */
 const miniNanoProfile = (
@@ -401,6 +407,32 @@ const BUILTIN_RULES: ProfileRule[] = [
       cacheReadRate: 0.25,
       outputRate: 3,
       providerImageCap: 32,
+      stripCols: 84,
+      maxHeightPx: 512,
+      minCompressTokens: 500,
+      factSheetFormat: 'full',
+      history: { ...NATIVE_14PX_HISTORY },
+      style: {
+        ...BASE_STYLE,
+        font: 'jetbrains-mono-14',
+        aa: true,
+        grid: false,
+        gridCols: 0,
+      },
+    },
+  },
+
+  // Kimi K3.2 Flash (opt-in). Default Spleen 5x8 is illegible (0/5 hex, 0/15 gist),
+  // whereas native JetBrains Mono 14px / 84 cols / maxH 512 passes the full 237-call
+  // quality-v2 suite (100/100 arithmetic, 91/98 gist, 18/18 state, 15/15 exact hex,
+  // 0/15 confabulated on completed sessions) while cutting prompt tokens by 56–60%.
+  {
+    test: isKimiK32FlashModel,
+    profile: {
+      // Measured on moonshotai/Kimi-K3.2-Flash: 764x504 (0.3851 MP) = 236 image tokens (~613 tok/MP).
+      vision: { regime: 'mpix', tokensPerMegapixel: 613 },
+      cacheReadRate: 0.25,
+      outputRate: 3,
       stripCols: 84,
       maxHeightPx: 512,
       minCompressTokens: 500,

@@ -10,6 +10,7 @@ import { openAIImageDetail, historyFactSheet } from '../../dist/core/openai.js';
 import { summarize, normalizedUsage } from './summarize.mjs';
 import { inferenceSettings } from './clients.mjs';
 import { buildAgyEnv, agyUsageToMetadata, parseAgyOutput } from '../gemini-profile/gemini-client.mjs';
+import { buildCodexEnv, buildCodexArgs, codexUsageToResponses, parseCodexOutput } from './codex-client.mjs';
 import { anthropicMessagesEndpoint } from '../sol-profile/responses-client.mjs';
 
 test('built modules are fresh before paid evaluation', () => assertBuildFresh());
@@ -180,5 +181,88 @@ test('anthropicMessagesEndpoint resolves direct upstream and refuses pxpipe port
   } finally {
     if (oldUp === undefined) delete process.env.ANTHROPIC_UPSTREAM; else process.env.ANTHROPIC_UPSTREAM = oldUp;
     if (oldBase === undefined) delete process.env.ANTHROPIC_BASE_URL; else process.env.ANTHROPIC_BASE_URL = oldBase;
+  }
+});
+
+test('codex CLI adapter scrubs proxy/API-key env, builds isolated args, and maps usage', () => {
+  const cleaned = buildCodexEnv({
+    PATH: '/usr/bin',
+    HOME: '/Users/test',
+    CODEX_HOME: '/Users/test/.codex',
+    HTTP_PROXY: 'http://127.0.0.1:64720',
+    https_proxy: 'http://127.0.0.1:64720',
+    NODE_EXTRA_CA_CERTS: '/tmp/ca.pem',
+    PXPIPE: '1',
+    OPENAI_BASE_URL: 'http://127.0.0.1:47821',
+    OPENAI_API_KEY: 'sk-test',
+    CODEX_BASE_URL: 'http://127.0.0.1:47821',
+    CODEX_THREAD_ID: 'thread-123',
+  });
+  assert.deepEqual(cleaned, { PATH: '/usr/bin', HOME: '/Users/test', CODEX_HOME: '/Users/test/.codex' });
+
+  const args = buildCodexArgs({
+    model: 'gpt-6-astra',
+    reasoningEffort: 'medium',
+    workDir: '/tmp/work',
+    lastMessagePath: '/tmp/work/last.txt',
+    imagePaths: ['/tmp/work/eval-img-1.png', '/tmp/work/eval-img-2.png'],
+  });
+  assert(args.includes('--ignore-user-config'));
+  assert(args.includes('--ephemeral'));
+  assert(args.includes('--json'));
+  assert(args.includes('--effort'));
+  assert.equal(args[args.indexOf('--effort') + 1], 'medium');
+  assert.deepEqual(args.filter((a) => a === '-i').length, 2);
+  assert.equal(args[args.length - 1], '-');
+
+  const usage = codexUsageToResponses({
+    input_tokens: 18500,
+    cached_input_tokens: 4200,
+    output_tokens: 610,
+    reasoning_output_tokens: 450,
+  });
+  assert.deepEqual(normalizedUsage(usage, 'responses'), {
+    inputTokens: 18500,
+    outputTokens: 610,
+    reasoningTokens: 450,
+    cachedTokens: 4200,
+    cacheWriteTokens: 0,
+  });
+
+  const jsonl = [
+    JSON.stringify({ type: 'thread.started', thread_id: 't1' }),
+    JSON.stringify({ type: 'item.completed', item: { id: 'i1', type: 'agent_message', text: '  ANSWER: 42  ' } }),
+    JSON.stringify({
+      type: 'turn.completed',
+      usage: { input_tokens: 1200, cached_input_tokens: 300, output_tokens: 90, reasoning_output_tokens: 60 },
+    }),
+  ].join('\n');
+  const parsed = parseCodexOutput(jsonl);
+  assert.equal(parsed.text, 'ANSWER: 42');
+  assert.equal(parsed.usage.input_tokens, 1200);
+  assert.equal(parsed.usage.input_tokens_details.cached_tokens, 300);
+  assert.equal(parsed.usage.output_tokens_details.reasoning_tokens, 60);
+
+  assert.throws(
+    () => parseCodexOutput(JSON.stringify({ type: 'turn.failed', error: { message: 'rate limit' } })),
+    /codex CLI error: rate limit/,
+  );
+
+  const oldCli = process.env.CODEX_CLI;
+  const oldEff = process.env.CODEX_EFFORT;
+  const oldReas = process.env.QUALITY_REASONING;
+  try {
+    process.env.CODEX_CLI = '1';
+    delete process.env.CODEX_EFFORT;
+    delete process.env.QUALITY_REASONING;
+    assert.deepEqual(inferenceSettings('gpt-6-astra'), { family: 'responses', reasoning: 'low' });
+    process.env.CODEX_EFFORT = 'medium';
+    assert.deepEqual(inferenceSettings('gpt-6-astra'), { family: 'responses', reasoning: 'medium' });
+    process.env.QUALITY_REASONING = 'high';
+    assert.deepEqual(inferenceSettings('gpt-6-astra'), { family: 'responses', reasoning: 'high' });
+  } finally {
+    if (oldCli === undefined) delete process.env.CODEX_CLI; else process.env.CODEX_CLI = oldCli;
+    if (oldEff === undefined) delete process.env.CODEX_EFFORT; else process.env.CODEX_EFFORT = oldEff;
+    if (oldReas === undefined) delete process.env.QUALITY_REASONING; else process.env.QUALITY_REASONING = oldReas;
   }
 });

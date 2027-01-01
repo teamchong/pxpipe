@@ -7,14 +7,34 @@ import { join } from 'node:path';
 
 export function buildCodexEnv(baseEnv = process.env) {
   const env = { ...baseEnv };
+  const explicitProxy = String(baseEnv.CODEX_PROXY || '').trim();
   for (const key of Object.keys(env)) {
     if (
-      /^(HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|PXPIPE|OPENAI_BASE_URL|OPENAI_API_KEY|OPENAI_ORG_ID|OPENAI_PROJECT_ID|CODEX_BASE_URL|CODEX_API_KEY|CODEX_THREAD_ID|GEMINI_BASE_URL|ANTHROPIC_BASE_URL)/i.test(
+      /^(HTTP_PROXY|HTTPS_PROXY|NO_PROXY|ALL_PROXY|NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|PXPIPE|OPENAI_BASE_URL|OPENAI_API_KEY|OPENAI_ORG_ID|OPENAI_PROJECT_ID|CODEX_BASE_URL|CODEX_API_KEY|CODEX_THREAD_ID|CODEX_PROXY|GEMINI_BASE_URL|ANTHROPIC_BASE_URL)/i.test(
         key,
       )
     ) {
       delete env[key];
     }
+  }
+  if (explicitProxy) {
+    let parsed;
+    try {
+      parsed = new URL(explicitProxy);
+    } catch {
+      throw new Error(`Invalid CODEX_PROXY URL: ${explicitProxy}`);
+    }
+    if (parsed.port === '47821' || parsed.port === '47822') {
+      throw new Error(`Quality eval refuses pxpipe proxy port in CODEX_PROXY: ${explicitProxy}`);
+    }
+    env.HTTP_PROXY = explicitProxy;
+    env.HTTPS_PROXY = explicitProxy;
+    env.ALL_PROXY = explicitProxy;
+    env.http_proxy = explicitProxy;
+    env.https_proxy = explicitProxy;
+    env.all_proxy = explicitProxy;
+    env.NO_PROXY = '127.0.0.1,localhost,::1';
+    env.no_proxy = '127.0.0.1,localhost,::1';
   }
   return env;
 }

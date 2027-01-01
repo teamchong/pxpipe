@@ -200,6 +200,21 @@ test('codex CLI adapter scrubs proxy/API-key env, builds isolated args, and maps
   });
   assert.deepEqual(cleaned, { PATH: '/usr/bin', HOME: '/Users/test', CODEX_HOME: '/Users/test/.codex' });
 
+  const proxied = buildCodexEnv({
+    PATH: '/usr/bin',
+    HTTP_PROXY: 'http://127.0.0.1:64720',
+    CODEX_PROXY: 'http://127.0.0.1:7890',
+  });
+  assert.equal(proxied.HTTP_PROXY, 'http://127.0.0.1:7890');
+  assert.equal(proxied.HTTPS_PROXY, 'http://127.0.0.1:7890');
+  assert.equal(proxied.ALL_PROXY, 'http://127.0.0.1:7890');
+  assert.equal(proxied.NO_PROXY, '127.0.0.1,localhost,::1');
+  assert.equal(proxied.CODEX_PROXY, undefined);
+  assert.throws(
+    () => buildCodexEnv({ CODEX_PROXY: 'http://127.0.0.1:47822' }),
+    /refuses pxpipe proxy port/,
+  );
+
   const args = buildCodexArgs({
     model: 'gpt-6-astra',
     reasoningEffort: 'medium',

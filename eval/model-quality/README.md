@@ -32,10 +32,11 @@ selected client; the pxpipe port is rejected. Kimi requires an explicit direct
 `KIMI_QUALITY_BASE_URL`. Set `AGY_CLI=1` (and optional `AGY_EFFORT`) to run
 Gemini models through the local `agy -p` CLI harness instead of direct HTTP.
 Set `CODEX_CLI=1` (with `QUALITY_REASONING` or `CODEX_EFFORT`, and optional
-`CODEX_BIN` / `CODEX_TIMEOUT_MS`) to run OpenAI Responses models through the
-local `codex exec --json` CLI using ChatGPT/Codex subscription auth (user config,
-proxy vars, and `OPENAI_API_KEY` are scrubbed so calls stay direct and off API
-billing). No model's paid suite is triggered by testing another.
+`CODEX_BIN` / `CODEX_PROXY` / `CODEX_TIMEOUT_MS`) to run OpenAI Responses models
+through the local `codex exec --json` CLI using ChatGPT/Codex subscription auth
+(user config, ambient proxy vars, and `OPENAI_API_KEY` are scrubbed so calls stay
+direct and off API billing; set `CODEX_PROXY` when an explicit upstream proxy is
+required). No model's paid suite is triggered by testing another.
 
 The Sol/Grok/Gemini/Qwen/GLM `novel-arithmetic.mjs`, `gist-recall.mjs`, and
 `verbatim-hex.mjs` entrypoints now delegate here. Their legacy model/live env
